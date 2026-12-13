@@ -941,6 +941,7 @@ function normalizeJournalEntry(entry) {
     id: entry.id || genId(),
     sermonId: entry.sermonId || "",
     phaseId: entry.phaseId || "",
+    kind: ["Idea", "Illustration", "Quotation", "Question", "Application"].includes(entry.kind) ? entry.kind : "Idea",
     title: entry.title || "",
     body: entry.body || "",
     createdAt: entry.createdAt || now,
@@ -1427,6 +1428,7 @@ window.addEventListener("popstate", (event) => {
 const NAV_ITEMS = [
   ["home", "Home"],
   ["library", "Library"],
+  ["journal", "Notes"],
 ];
 
 const NAV_GROUPS = [
@@ -1437,7 +1439,6 @@ const NAV_GROUPS = [
     ["ahead", "Stay Ahead"],
   ]],
   ["Tools", [
-    ["journal", "Notes"],
     ["debrief", "Debrief"],
     ["lens", "Congregational Lens"],
   ]],
@@ -1545,6 +1546,9 @@ function renderTopbar(active) {
         ${NAV_GROUPS.map(renderNavGroup).join("")}
       </nav>
       <div class="pf-top-right">
+        <button type="button" class="pf-quick-trigger" data-action="capture-open" aria-label="Quick Note" aria-haspopup="dialog" aria-keyshortcuts="Alt+N" title="Quick Note">
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M12 20h9M16 4a2.8 2.8 0 0 1 4 4L9 19l-5 1 1-5Z"/></svg><span>Quick Note</span>
+        </button>
         ${ui.auth.status ? `<span class="pf-top-status"><i class="pf-top-dot"></i>${escapeHtml(ui.auth.status)}</span>` : ""}
         <button class="pf-icon-btn pf-top-cell" data-action="toggle-theme" aria-label="Toggle theme" title="Toggle light / dark">
           ${
@@ -3202,17 +3206,53 @@ function pulpitTargetEnd(sermon) {
   return fmtWallClock(end);
 }
 
+function memoryCues(sermon) {
+  return Array.isArray(sermon?.delivery?.memoryCues)
+    ? sermon.delivery.memoryCues.filter(cue => typeof cue?.hint === "string" && typeof cue?.text === "string") : [];
+}
+function renderPulpitAids(aid) {
+  return `<div class="pf-pulpit-aids" role="group" aria-label="Preaching aid">${[["text", "With notes"], ["cues", "Cues only"], ["none", "No notes"]].map(([key,label]) =>
+    `<button class="pf-pulpit-btn" data-action="pulpit-aid" data-aid="${key}" aria-pressed="${key === aid}">${label}</button>`).join("")}</div>`;
+}
+function renderRecallPulpit(active, aid) {
+  const cues = memoryCues(active);
+  const index = Math.max(0, Math.min(ui.pulpit.cue || 0, cues.length - 1));
+  const cue = cues[index];
+  const hint = Boolean(ui.pulpit.hint);
+  const showCue = cue && (aid === "cues" || hint);
+  return `<div class="pf-pulpit pf-recall theme-${attr(state.pulpitPrefs.theme)}" data-pulpit>
+    <header class="pf-pulpit-bar"><button class="pf-pulpit-btn" data-action="pulpit-exit">Exit</button>${renderPulpitAids(aid)}</header>
+    <main class="pf-recall-body">
+      <div class="pf-recall-timer" role="timer" data-practice-timer>${fmtClock(ui.practice.seconds)}</div>
+      <p>Target: ${Number(active.length) || 40} min</p>
+      <button class="pf-pulpit-btn pf-pulpit-start" data-action="practice-toggle">${ui.practice.running ? "Pause timer" : ui.practice.seconds ? "Resume timer" : "Start timer"}</button>
+      ${cue ? `<section aria-label="Memory cue">
+        ${showCue ? `<small>Cue ${index + 1} of ${cues.length}</small><h2>${escapeHtml(cue.hint)}</h2>
+          ${hint ? `<p class="pf-recall-wording">${escapeHtml(cue.text)}</p>` : '<p>Say it in your own words first.</p>'}` : ""}
+        <div class="pf-recall-controls">
+          ${showCue && cues.length > 1 ? `<button class="pf-pulpit-btn" data-action="pulpit-memory-step" data-delta="-1" ${index ? "" : "disabled"}>Previous</button>` : ""}
+          <button class="pf-pulpit-btn" data-action="pulpit-rescue">${hint ? "Hide hint" : "Show hint"}</button>
+          ${showCue && cues.length > 1 ? `<button class="pf-pulpit-btn" data-action="pulpit-memory-step" data-delta="1" ${index + 1 < cues.length ? "" : "disabled"}>Next</button>` : ""}
+        </div>
+      </section>` : aid === "cues" ? '<p>No cues yet. Make one from a note in the Notes Inbox.</p>' : ""}
+    </main>
+  </div>`;
+}
+
 function renderPulpitView(active) {
   if (!active) {
     return `<div class="pf-page pf-page-read pf-fade" style="padding-top:60px;">${renderNeedSermon("Pulpit View opens your current sermon - start one first.")}</div>`;
   }
   const sections = pulpitSections(active);
+  const aid = ui.pulpit.aid || (sections.length ? "text" : "none");
+  if (aid !== "text") return renderRecallPulpit(active, aid);
   if (!sections.length) {
     return `
       <div class="pf-page pf-page-read pf-fade" style="padding-top:60px;">
         <div class="pf-empty">Pulpit View opens once this sermon has content - a manuscript with headings, or an outline.
           <div style="margin-top:14px;display:flex;gap:8px;justify-content:center;flex-wrap:wrap;">
             <button class="pf-btn pf-btn-primary" data-view="editor">Write the manuscript</button>
+            <button class="pf-btn" data-action="pulpit-aid" data-aid="none">Use no notes</button>
             <button class="pf-btn" data-view="workspace">Back to the Workspace</button>
           </div>
         </div>
@@ -3245,6 +3285,7 @@ function renderPulpitView(active) {
         </div>
       </header>
 
+      ${renderPulpitAids("text")}
       ${ui.pulpit.showSettings ? renderPulpitSettings(prefs) : ""}
       ${prefs.showProgress ? `<div class="pf-pulpit-progress" aria-hidden="true"><i style="width:${Math.round(((index + 1) / sections.length) * 100)}%"></i></div>` : ""}
 
@@ -3376,6 +3417,7 @@ function librarySermons() {
 function librarySearchText(sermon) {
   return [
     sermon.passage,
+    passageBook(sermon.passage)?.name,
     sermon.title,
     sermon.series,
     (sermon.tags || []).join(" "),
@@ -3486,7 +3528,7 @@ function libraryBrowseOptions(sermons) {
     const book = passageBook(sermon.passage)?.name;
     if (book) books.set(book, (books.get(book) || 0) + 1);
     const name = sermon.series.trim();
-    if (name) series.set(name, (series.get(name) || 0) + 1);
+    series.set(name, (series.get(name) || 0) + 1);
     for (const tag of sermon.tags || []) {
       if (tag) topics.set(tag, (topics.get(tag) || 0) + 1);
     }
@@ -3510,7 +3552,7 @@ function renderLibrary() {
   const filtered = all
     .filter((sermon) => !query || librarySearchText(sermon).includes(query))
     .filter((sermon) => !filter.book || passageBook(sermon.passage)?.name === filter.book)
-    .filter((sermon) => !filter.series || sermon.series.trim() === filter.series)
+    .filter((sermon) => !filter.series || (filter.series === "__standalone__" ? !sermon.series.trim() : sermon.series.trim() === filter.series))
     .filter((sermon) => !filter.topic || (sermon.tags || []).includes(filter.topic));
   const options = libraryBrowseOptions(all);
   const groups = libraryGroups(filtered);
@@ -3536,13 +3578,13 @@ function renderLibrary() {
       ${
         all.length
           ? `<div class="pf-lib-browse">
-              <select class="pf-select" data-action="library-browse" data-kind="book" title="Browse by passage">
-                <option value="">- Browse Passages -</option>
+              <select class="pf-select" data-action="library-browse" data-kind="book" title="Browse by Bible book" aria-label="Bible book">
+                <option value="">All Bible books</option>
                 ${options.books.map(([name, count]) => `<option value="${attr(name)}" ${filter.book === name ? "selected" : ""}>${escapeHtml(name)} (${count})</option>`).join("")}
               </select>
-              <select class="pf-select" data-action="library-browse" data-kind="series" title="Browse by series">
-                <option value="">- Browse Series -</option>
-                ${options.series.map(([name, count]) => `<option value="${attr(name)}" ${filter.series === name ? "selected" : ""}>${escapeHtml(name)} (${count})</option>`).join("")}
+              <select class="pf-select" data-action="library-browse" data-kind="series" title="Browse by series" aria-label="Sermon series">
+                <option value="">All series</option>
+                ${options.series.map(([name, count]) => { const value = name || "__standalone__"; return `<option value="${attr(value)}" ${filter.series === value ? "selected" : ""}>${escapeHtml(name || "Standalone")} (${count})</option>`; }).join("")}
               </select>
               <select class="pf-select" data-action="library-browse" data-kind="topic" title="Browse by topic">
                 <option value="">- Browse Topics -</option>
@@ -8320,9 +8362,32 @@ const BOOK_MATCHES = BIBLE_BOOKS.flatMap(([name, testament, genre, aliases]) =>
 ).sort((a, b) => b.alias.length - a.alias.length);
 
 function passageBook(passage) {
-  const clean = String(passage || "").trim().toLowerCase();
+  const clean = String(passage || "").trim().toLowerCase()
+    .replace(/^(iii|ii|i)(?=[ .])/i, value => ({ i: "1", ii: "2", iii: "3" })[value])
+    .replace(/^(\d)\s*\.?\s*(?=[a-z])/, "$1 ");
   if (!clean) return null;
-  return BOOK_MATCHES.find((book) => clean.startsWith(book.alias)) || null;
+  const known = BOOK_MATCHES.find(book => clean.startsWith(book.alias) && /^(?:$|[\s.\d:–-])/.test(clean.slice(book.alias.length)));
+  if (known) return known;
+  const abbr = clean.match(/^(\d\s+)?([a-z]{2,})(?=[.\s]*\d)/);
+  if (!abbr) return null;
+  const compact = ((abbr[1] || "") + abbr[2]).replace(/\s/g, "");
+  const conventional = {
+    ge:"Genesis", ex:"Exodus", dt:"Deuteronomy", jdg:"Judges", ru:"Ruth",
+    "1sa":"1 Samuel", "2sa":"2 Samuel", "1ki":"1 Kings", "2ki":"2 Kings",
+    "1ch":"1 Chronicles", "2ch":"2 Chronicles", ne:"Nehemiah", ps:"Psalms",
+    pr:"Proverbs", ec:"Ecclesiastes", ss:"Song of Solomon", is:"Isaiah", jer:"Jeremiah",
+    eze:"Ezekiel", da:"Daniel", am:"Amos", mic:"Micah", zep:"Zephaniah",
+    mt:"Matthew", mk:"Mark", lk:"Luke", jn:"John", ac:"Acts", ro:"Romans",
+    "1co":"1 Corinthians", "2co":"2 Corinthians", ga:"Galatians", eph:"Ephesians",
+    php:"Philippians", col:"Colossians", "1th":"1 Thessalonians", "2th":"2 Thessalonians",
+    "1ti":"1 Timothy", "2ti":"2 Timothy", tit:"Titus", phm:"Philemon", heb:"Hebrews",
+    jas:"James", "1pe":"1 Peter", "2pe":"2 Peter", "1jn":"1 John", "2jn":"2 John", "3jn":"3 John", re:"Revelation"
+  };
+  const canonical = conventional[compact];
+  const candidates = BIBLE_BOOKS.filter(([name]) => canonical ? name === canonical : name.toLowerCase().replace(/\s/g, "").startsWith(compact));
+  if (candidates.length !== 1) return null;
+  const [name, testament, genre] = candidates[0];
+  return { name, testament, genre };
 }
 
 function dietSermons() {
@@ -8657,6 +8722,133 @@ function renderSearchResults(query) {
   `;
 }
 
+function captureDraftKey() {
+  return "pf:capture-draft:" + (ui.auth.user?.id || "local");
+}
+
+function openQuickCapture() {
+  if (state.view === "signin" || ui.auth.loading) return;
+  const existing = document.getElementById("pf-capture");
+  if (existing?.open) return;
+  existing?.remove();
+  const trigger = document.activeElement;
+  const key = captureDraftKey();
+  let draft = {};
+  try { draft = JSON.parse(localStorage.getItem(key) || "{}") || {}; } catch {}
+  const dialog = document.createElement("dialog");
+  dialog.id = "pf-capture";
+  dialog.className = "pf-capture";
+  dialog.setAttribute("aria-labelledby", "pf-capture-title");
+  const kinds = ["Idea", "Illustration", "Quotation", "Question", "Application"];
+  dialog.innerHTML = `<form>
+    <header><h2 id="pf-capture-title">Quick Note</h2><button type="button" class="pf-btn pf-btn-ghost" data-capture-close>Close</button></header>
+    <label for="pf-capture-body">Your note</label>
+    <textarea id="pf-capture-body" name="body" rows="4" maxlength="12000" required autofocus placeholder="Type an idea or use your keyboard’s mic…">${escapeHtml(draft.body || "")}</textarea>
+    <label for="pf-capture-kind">Type <small>(optional)</small></label>
+    <select id="pf-capture-kind" name="kind">${kinds.map(kind => `<option ${kind === draft.kind ? "selected" : ""}>${kind}</option>`).join("")}</select>
+    <footer><small>Saved to your Notes Inbox.</small><button type="submit" class="pf-btn pf-btn-primary">Save note</button></footer>
+  </form>`;
+  const form = dialog.querySelector("form");
+  const body = form.elements.body;
+  const save = form.querySelector('[type="submit"]');
+  const update = () => {
+    save.disabled = !body.value.trim();
+    try {
+      if (body.value.trim()) localStorage.setItem(key, JSON.stringify({ body: body.value, kind: form.elements.kind.value }));
+      else localStorage.removeItem(key);
+    } catch {}
+  };
+  form.addEventListener("input", update);
+  dialog.querySelector("[data-capture-close]").addEventListener("click", () => dialog.close());
+  dialog.addEventListener("close", () => {
+    dialog.remove();
+    (trigger?.isConnected ? trigger : document.querySelector('[data-action="capture-open"]'))?.focus();
+  });
+  form.addEventListener("submit", event => {
+    event.preventDefault();
+    if (!body.value.trim() || key !== captureDraftKey() || ui.auth.loading) return;
+    const entry = normalizeJournalEntry({ body: body.value.trim(), kind: form.elements.kind.value, phaseId: "pf-inbox" });
+    // Check local persistence before closing; keep the draft if storage is full.
+    state.journalEntries.unshift(entry);
+    try { saveState(); } catch {
+      state.journalEntries.shift();
+      form.querySelector("footer small").textContent = "Couldn’t save. Copy your note and try again.";
+      return;
+    }
+    try { localStorage.removeItem(key); } catch {}
+    dialog.close();
+    ui.captureTab = "inbox";
+    showBanner("Saved to Notes Inbox.");
+    render();
+  });
+  document.body.appendChild(dialog);
+  update();
+  dialog.showModal();
+  body.focus();
+}
+
+function renderCaptureBank(selected, query) {
+  const tab = ui.captureTab || "inbox";
+  const inbox = state.journalEntries.filter(entry => !entry.sermonId && entry.phaseId !== "pf-library");
+  const filed = state.journalEntries.filter(entry => entry.sermonId && entry.sermonId === selected?.id);
+  const reusable = state.journalEntries.filter(entry => entry.phaseId === "pf-library");
+  const lists = { inbox, notes: filed, library: reusable };
+  const visible = (query ? state.journalEntries : lists[tab]).filter(entry =>
+    !query || [entry.title, entry.body, entry.kind].join(" ").toLowerCase().includes(query.toLowerCase()));
+  return `<section class="pf-capture-bank" aria-label="Captured notes">
+    <div class="pf-capture-tabs" role="group" aria-label="Captured note views">
+      ${[["inbox","Inbox"],["notes","Sermon Notes"],["library","Library"]].map(([key,label]) =>
+        `<button class="pf-btn ${tab === key ? "pf-btn-primary" : "pf-btn-ghost"}" data-action="capture-tab" data-kind="${key}" aria-pressed="${tab === key}">${label}${key === "inbox" && inbox.length ? ` (${inbox.length})` : ""}</button>`).join("")}
+    </div>
+    ${visible.length ? visible.map(renderCapturedNote).join("") : `<p class="pf-helper">${query ? "No captured notes match." : tab === "inbox" ? "The inbox is clear. Use Quick Note to save an idea." : tab === "notes" ? "No captured notes filed with this sermon." : "Save reusable ideas here from any note."}</p>`}
+  </section>`;
+}
+
+function renderCapturedNote(entry) {
+  const sermon = state.sermons.find(sermon => sermon.id === entry.sermonId);
+  const loc = sermon ? journalSermonLabel(sermon) : entry.phaseId === "pf-library" ? "Library" : "Inbox";
+  return `<article class="pf-captured-note">
+    <small>${escapeHtml(entry.kind)} · ${escapeHtml(loc)}</small>
+    <p>${escapeHtml(entry.body)}</p>
+    <details>
+      <summary>Use note</summary>
+      ${state.sermons.length ? `<form data-form="capture-use">
+        <input type="hidden" name="entry" value="${attr(entry.id)}">
+        <label>Sermon<select class="pf-select" name="sermon">${state.sermons.map(item =>
+          `<option value="${attr(item.id)}" ${item.id === (sermon?.id || state.activeId) ? "selected" : ""}>${escapeHtml(journalSermonLabel(item))}</option>`).join("")}</select></label>
+        <label>Memory cue hint <small>(optional)</small><input class="pf-input" name="hint" maxlength="90" placeholder="e.g. The sidewalk story"></label>
+        <div class="pf-capture-buttons"><button class="pf-btn" type="submit" name="intent" value="file">File with sermon</button><button class="pf-btn" type="submit" name="intent" value="cue">Make a memory cue</button></div>
+      </form>` : '<p class="pf-helper">Create a sermon to file this note or make a cue.</p>'}
+      <button class="pf-btn pf-btn-ghost" data-action="capture-library" data-entry="${attr(entry.id)}">${entry.phaseId === "pf-library" ? "Move to Inbox" : "Save copy to Library"}</button>
+    </details>
+  </article>`;
+}
+
+function useCapturedNote(form, intent) {
+  const data = Object.fromEntries(new FormData(form));
+  const entry = state.journalEntries.find(item => item.id === data.entry);
+  const sermon = state.sermons.find(item => item.id === data.sermon);
+  if (!entry || !sermon || ui.auth.loading) return;
+  if (intent === "cue") {
+    const cues = memoryCues(sermon);
+    const hint = data.hint.trim() || entry.title || (entry.kind === "Idea" ? "Recall this idea" : entry.kind);
+    if (!cues.some(cue => cue.sourceId === entry.id && cue.text === entry.body && cue.hint === hint)) {
+      sermon.delivery = { ...sermon.delivery, memoryCues: [...cues, { id: genId(), sourceId: entry.id, hint, text: entry.body }] };
+      sermon.updatedAt = new Date().toISOString();
+    }
+  }
+  if (entry.phaseId !== "pf-library") {
+    entry.sermonId = sermon.id;
+    if (!entry.phaseId || entry.phaseId === "pf-inbox") entry.phaseId = "general";
+    entry.updatedAt = new Date().toISOString();
+    ui.notesSermonId = sermon.id;
+    ui.captureTab = "notes";
+  }
+  saveState();
+  showBanner(intent === "cue" ? "Memory cue saved. Open Pulpit to rehearse it." : "Note filed with the sermon.");
+  render();
+}
+
 function renderJournal(active) {
   const query = (ui.notesQuery || "").trim();
   const tags = allTags();
@@ -8687,6 +8879,7 @@ function renderJournal(active) {
             .join("")}
         </select>
       </div>
+      ${renderCaptureBank(selected, query)}
       ${
         tags.length && !query
           ? `<div class="pf-filter-chips" style="margin-bottom:18px;">
@@ -10467,6 +10660,15 @@ function closeOverlays() {
   ui.libImport.show = false;
 }
 
+document.addEventListener("keydown", (event) => {
+  if (event.altKey && !event.ctrlKey && !event.metaKey && event.key.toLowerCase() === "n") {
+    if (!document.querySelector("dialog[open]") && state.view !== "signin" && state.view !== "pulpit") {
+      event.preventDefault();
+      openQuickCapture();
+    }
+  }
+});
+
 document.addEventListener("click", (event) => {
   // Any click outside the heading dropdown closes it.
   if (!event.target.closest(".pf-tool-menu-wrap")) closeToolMenus();
@@ -10526,6 +10728,37 @@ document.addEventListener("click", (event) => {
   }
 
   const action = target.dataset.action;
+  if (action === "capture-open") return openQuickCapture();
+  if (action === "capture-tab") {
+    if (["inbox","notes","library"].includes(target.dataset.kind)) ui.captureTab = target.dataset.kind;
+    return render();
+  }
+  if (action === "capture-library") {
+    const entry = state.journalEntries.find(item => item.id === target.dataset.entry);
+    if (!entry || ui.auth.loading) return;
+    if (entry.phaseId === "pf-library") entry.phaseId = "pf-inbox";
+    else if (!state.journalEntries.some(item => item.phaseId === "pf-library" && item.body === entry.body && item.kind === entry.kind)) {
+      state.journalEntries.unshift(normalizeJournalEntry({ title: entry.title, body: entry.body, kind: entry.kind, phaseId: "pf-library" }));
+    }
+    saveState();
+    showBanner(entry.phaseId === "pf-inbox" && ui.captureTab === "library" ? "Moved to Inbox." : "Note saved.");
+    return render();
+  }
+  if (action === "pulpit-aid") {
+    ui.pulpit.aid = ["text", "cues", "none"].includes(target.dataset.aid) ? target.dataset.aid : "text";
+    ui.pulpit.cue = 0;
+    ui.pulpit.hint = false;
+    return render();
+  }
+  if (action === "pulpit-rescue") {
+    ui.pulpit.hint = !ui.pulpit.hint;
+    return render();
+  }
+  if (action === "pulpit-memory-step") {
+    ui.pulpit.cue = Math.max(0, Math.min(memoryCues(getActive()).length - 1, (ui.pulpit.cue || 0) + Number(target.dataset.delta)));
+    ui.pulpit.hint = false;
+    return render();
+  }
   if (action === "toggle-theme") setTheme(state.theme === "dark" ? "light" : "dark");
   if (action === "open-account") {
     if (state.view !== "profile" && state.view !== "signin") ui.lastView = state.view;
@@ -11123,6 +11356,10 @@ document.addEventListener("click", (event) => {
     togglePracticeTimer();
   }
   if (action === "pulpit-exit") {
+    if (ui.practice.running) { ui.practice.running = false; recordPracticeRun(); }
+    ui.pulpit.aid = "";
+    ui.pulpit.cue = 0;
+    ui.pulpit.hint = false;
     releasePracticeWakeLock();
     state.view = "workspace";
     saveState();
@@ -11673,6 +11910,7 @@ document.addEventListener("submit", (event) => {
   if (form.dataset.form === "sermon-details") saveDetails(form);
   if (form.dataset.form === "import-sermon") importSermon(form);
   if (form.dataset.form === "journal-entry") saveJournalEntry();
+  if (form.dataset.form === "capture-use") useCapturedNote(form, event.submitter?.value || "file");
 });
 
 document.addEventListener("input", (event) => {
@@ -12236,7 +12474,15 @@ let followLiveTimer = null;
 function pulpitStep(delta) {
   const active = getActive();
   if (!active) return;
+  if (ui.pulpit.aid === "none") return;
+  if (ui.pulpit.aid === "cues") {
+    ui.pulpit.cue = Math.max(0, Math.min(memoryCues(active).length - 1, (ui.pulpit.cue || 0) + delta));
+    ui.pulpit.hint = false;
+    render();
+    return;
+  }
   const sections = pulpitSections(active);
+  if (!sections.length) return;
   const next = Math.min(sections.length - 1, Math.max(0, ui.pulpit.section + delta));
   if (next === ui.pulpit.section) return;
   ui.pulpit.section = next;
