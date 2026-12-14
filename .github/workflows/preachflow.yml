@@ -1,0 +1,33 @@
+name: PreachFlow checks
+on:
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  browser:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+      - run: npm ci
+      - run: npm run build
+      - run: npm install --no-save --package-lock=false jsdom@26.1.0 playwright@1.56.1
+      - run: node scripts/workflow.drive.mjs
+      - name: Check mobile rehearsal, offline reopening and the full app
+        run: |
+          PF_CHROMIUM="$(command -v google-chrome)"
+          export PF_CHROMIUM
+          "$PF_CHROMIUM" --version
+          node server.mjs &
+          server=$!
+          trap 'kill "$server"' EXIT
+          curl -fsS --retry 5 --retry-connrefused http://127.0.0.1:4173/app > /dev/null
+          node scripts/phone.drive.mjs
+          npm test

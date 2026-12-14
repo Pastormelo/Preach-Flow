@@ -1,0 +1,65 @@
+// Local regression check. Install jsdom as a development-only tool to run it.
+import {readFileSync} from "node:fs";
+import assert from "node:assert/strict";
+import {JSDOM} from "jsdom";
+const dom=new JSDOM('<div id="app"></div>',{runScripts:"outside-only",url:"http://localhost/app",pretendToBeVisual:true});
+const w=dom.window,d=w.document,errors=[];
+w.addEventListener("error",e=>errors.push(e.message));
+w.scrollTo=()=>{};w.HTMLElement.prototype.scrollIntoView=()=>{};
+w.HTMLDialogElement.prototype.showModal=function(){this.open=true};
+w.HTMLDialogElement.prototype.close=function(){this.open=false;this.dispatchEvent(new w.Event("close"));};
+w.fetch=async()=>({json:async()=>({}),ok:true});
+w.confirm=()=>true;w.alert=msg=>{throw Error(msg);};
+const $=sel=>{const el=d.querySelector(sel);if(!el)throw Error("Missing "+sel+" on "+d.body.textContent.trim().slice(0,150));return el;};
+const act=(name,sel="")=>$('[data-action="'+name+'"]'+sel).click();
+const tab=i=>act("flow-stage",'[data-index="'+i+'"]');
+const fill=(sel,x)=>{const el=$(sel);el.value=x;el.dispatchEvent(new w.Event("input",{bubbles:true}));};
+const view=name=>{w.__pf.state.view=name;w.__pf.render()};
+const start=(ref,date,style)=>{
+  view("home");act("new-sermon");fill("#new-passage",ref);fill("#new-date",date);fill("#new-format",style);fill("#new-series","Light");
+  assert.equal($("#new-length").value,"42");assert.equal($("#flow-max").value,"45");
+  $('[data-form="new-sermon"] button[type=submit]').click();
+  assert.equal(d.querySelectorAll('.flow-stages button').length,4);
+};
+try {
+  const script=readFileSync("src/app.js","utf8");
+  w.eval(script+'\nwindow.qa={getActive,librarySearchText,guessImportMeta,buildSharePayload,SHARE_KINDS,normalizeSermon,elapsed,timeAdvice,ui,render,phaseNoteText,manuscriptPhaseDef};');
+  // Let the initial status and Bible picker requests settle before simulating input.
+  await new Promise(resolve=>setImmediate(resolve));
+  const qa=w.qa;
+  start("1 John 1:5-10","2030-06-09","No notes");
+  const active=qa.getActive;
+  assert.equal(active().draftBy,"2030-06-06");
+  fill("#private-meditation","SECRET TEXT");fill("[data-study]","study phrase");
+  tab(1);fill('[data-phase="aim"][data-key="burden"]',"God is light.");act("outline-add");fill('[data-action="outline-title"]',"Walk in the light");
+  tab(2);assert.equal($('[data-action="phase-editor"]').textContent.trim(),"");
+  const editor=$('[data-action="phase-editor"]');editor.innerHTML="<p>Opening</p><p>IF TIME: extra story</p><p>Final application</p>";
+  editor.dispatchEvent(new w.Event("input",{bubbles:true}));
+  assert.match(active().notes.manuscript,/Final application/);
+  for(const kind of qa.SHARE_KINDS)assert.doesNotMatch(JSON.stringify(qa.buildSharePayload(active(),kind.key)),/SECRET TEXT/);
+  tab(3);
+  for(const cue of ["Opening","Closing"]){fill('.flow-cue-form [name=hint]',cue);fill('.flow-cue-form textarea',"My "+cue);$('.flow-cue-form button').click();}
+  act('flow-weak');act('flow-weak-only');assert.match(d.body.textContent,/Cue 1 of 1/);
+  act('pulpit-rescue');assert.match(d.body.textContent,/My Opening/);
+  act('pulpit-aid','[data-aid=none]');assert.doesNotMatch(d.body.textContent,/SECRET TEXT|My Opening/);
+  act('practice-toggle');qa.ui.pulpit.startedAt=new Date(Date.now()-13e3).toISOString();act('practice-toggle');
+  assert.equal(qa.ui.practice.seconds,13);act('pulpit-exit');view('pulpit');assert.equal(qa.ui.practice.seconds,13);
+  assert.equal(qa.ui.pulpit.aid,"none");act('pulpit-aid','[data-aid=text]');act('flow-optional');assert.doesNotMatch(d.body.textContent,/extra story|SECRET TEXT/);assert.match(d.body.textContent,/Final application/);
+  assert.equal(qa.timeAdvice(active(),2520),"Target reached");assert.equal(qa.timeAdvice(active(),2700),"Limit reached");
+  act('pulpit-exit');act('flow-guide');$('.pf-ws-grid');act('flow-guide');
+  start("Psalm 23","2030-06-12","Detailed outline");assert.match(d.body.textContent,/Wednesday/i);assert.match(d.body.textContent,/Previous in series/);
+  view('pulpit');assert.equal(qa.ui.practice.seconds,0);act('practice-toggle');qa.ui.pulpit.startedAt=new Date(Date.now()-2700000).toISOString();act('flow-finish');assert.equal(active().practice.lastSeconds,2700);
+  for(const ref of ["John 1:1-5","1 John 1:5–10","John 4:1-15"])assert.equal(qa.guessImportMeta("2026-11-01 "+ref+" - Test.txt").passage,ref.replace("–","-"));
+  const migrated=qa.normalizeSermon({notes:{meditation:"personal",manuscript:"lantern"}});
+  assert.equal(migrated.reflections.meditation,"personal");assert.doesNotMatch(qa.librarySearchText(migrated),/personal/);assert.match(qa.librarySearchText(migrated),/lantern/);
+  act('capture-open');fill('#pf-capture-body','flashlight');fill('#pf-capture-kind','Quotation');$('#pf-capture button[type=submit]').click();
+  view('journal');fill('[data-action=notes-query]',"flashlight");assert.match(d.body.textContent,/1 match for/);
+  assert.equal(d.querySelectorAll('[value=cue]').length,0);
+  fill('[name=source]',"Page 8");$('[name=verified]').checked=true;act("flow-source");$('[value=cue]').click();
+  assert.ok(active().delivery.memoryCues.some(c=>c.text.includes("flashlight")));
+  act("open-account");assert.equal(d.querySelectorAll('[data-action=flow-mark]').length,4);
+  assert.equal($('[data-action=flow-mark][aria-pressed=true]').textContent,"01 Open Word");
+  for(const i of [1,2,3,0]){act('flow-mark','[data-index="'+i+'"]');assert.equal(w.__pf.state.preachingProfile.mark,i);}
+  assert.deepEqual(errors,[]);
+  console.log("PASS sermon workflow, private writing, all share payloads, notes, timers, imports, search, logos and rehearsal.");
+}finally{await new Promise(resolve=>setImmediate(resolve));w.close();}

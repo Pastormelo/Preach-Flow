@@ -105,6 +105,7 @@ const CONTRAST_AUDIT = `(() => {
   return [...new Set(out)];
 })()`;
 
+await page.route(/^https:\/\//, route => route.abort());
 await page.goto(`${BASE}/app`, { waitUntil: "domcontentloaded" });
 await page.waitForTimeout(800);
 
@@ -152,7 +153,9 @@ await page.fill("#new-title", "The Church on Display");
 await page.fill("#new-series", "Family Matters");
 await page.click("button[type=submit]");
 await page.waitForTimeout(700);
-check("a new sermon opens the workspace", (await page.locator(".pf-ws-grid").count()) === 1);
+check("a new sermon opens four preparation stages", (await page.locator(".flow-stages button").count()) === 4);
+await page.click('[data-action="flow-guide"]');
+check("the optional detailed guide opens", (await page.locator(".pf-ws-grid").count()) === 1);
 check("metadata strip shows the sermon's facts", (await page.locator(".pf-meta .pf-meta-cell").count()) >= 4);
 check("movement tabs replace the old journey dots", (await page.locator(".pf-move-tab").count()) === 4);
 check("the active movement is an inverted block", await page.evaluate(() => {
