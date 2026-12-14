@@ -25,7 +25,9 @@ await mkdir(path.join(DIST, "src"), { recursive: true });
 
 const appJs = await readFile(path.join(ROOT, "src/app.js"));
 const stylesCss = await readFile(path.join(ROOT, "src/styles.css"));
-const build = shortHash(appJs, stylesCss);
+const worker = await readFile(path.join(ROOT,"sw.js"),"utf8");
+const shell = await readFile(path.join(ROOT,"app.html"));
+const build = shortHash(appJs, stylesCss, worker, shell);
 
 const jsName = `app.${build}.js`;
 const cssName = `styles.${build}.css`;
@@ -44,3 +46,8 @@ for (const page of PAGES) {
 await cp(path.join(ROOT, "assets"), path.join(DIST, "assets"), { recursive: true });
 
 console.log(`built dist/ (build ${build}): src/${jsName}, src/${cssName}`);
+
+await writeFile(path.join(DIST, "sw.js"), worker
+  .replace("pf-shell-dev", `pf-shell-${build}`)
+  .replace("app.js?v=pf-4",jsName)
+  .replace("styles.css?v=pf-4",cssName));

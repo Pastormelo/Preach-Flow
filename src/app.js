@@ -506,7 +506,9 @@ function normalizePreachingProfile(profile) {
     day: str(source.day),
     // 2. Sermon defaults
     translation: str(source.translation),
-    length: str(source.length) || str(source.targetTime),
+    length: str(source.length) || str(source.targetTime) || "42",
+    maximum: str(source.maximum) || "45",
+    mark: [0,1,2,3].includes(source.mark)?source.mark:0,
     format: str(source.format),
     deliverable: str(source.deliverable),
     seriesBehavior: str(source.seriesBehavior),
@@ -547,7 +549,7 @@ const DEFAULT_DRAFT = {
   title: "",
   date: "",
   series: "",
-  length: "40",
+  length: "42",
   format: "Full manuscript",
 };
 
@@ -783,20 +785,36 @@ function applyStateSnapshot(snapshot) {
 }
 
 function normalizeSermon(sermon) {
+  const notes=migratePhaseNotes(sermon.notes||{});
+  const reflections={};
+  for (const id of ["plan","meditation","heart"]){
+    const old=typeof notes[id]==="string"?notes[id]:"";
+    reflections[id]=typeof sermon.reflections?.[id]==="string"?sermon.reflections[id]:old;
+    delete notes[id];
+  }
   return {
+    reflections,
+    studyNotes: typeof sermon.studyNotes==="string"?sermon.studyNotes:"",
+    reviewLegacy: sermon.reviewLegacy??Boolean(notes.manuscript&&!sermon.reflections&&!sermon.imported),
+    draftBy: sermon.draftBy||"",
+    maximum: Math.max(Number(sermon.length)||42,Number(sermon.maximum)||45),
+    guided: sermon.guided===true,
+    pulpitAid: ["text","none","cues"].includes(sermon.pulpitAid)?sermon.pulpitAid:"",
+    hideOptional: !!sermon.hideOptional,
+    alternatives: sermon.alternatives&&typeof sermon.alternatives==="object"?sermon.alternatives:{},
     id: sermon.id || genId(),
     passage: sermon.passage || "",
     title: sermon.title || "",
     date: sermon.date || "",
     series: sermon.series || "",
-    length: sermon.length || "40",
+    length: sermon.length || "42",
     format: sermon.format || "Full manuscript",
     completed: migrateCompletedPhases(Array.isArray(sermon.completed) ? sermon.completed : []),
     preached: Boolean(sermon.preached),
     imported: Boolean(sermon.imported),
     activePhase: sermon.activePhase || "plan",
     thread: Array.isArray(sermon.thread) ? sermon.thread : [],
-    notes: migrateWorkIntoOneDoc(migratePhaseNotes(sermon.notes && typeof sermon.notes === "object" ? sermon.notes : {})),
+    notes: migrateWorkIntoOneDoc(notes),
     // How much was written while each phase was open. The work itself is one
     // document; this is only so a phase's checklist can tell it was worked in.
     workLog: sermon.workLog && typeof sermon.workLog === "object" ? sermon.workLog : {},
@@ -941,7 +959,10 @@ function normalizeJournalEntry(entry) {
     id: entry.id || genId(),
     sermonId: entry.sermonId || "",
     phaseId: entry.phaseId || "",
-    kind: ["Idea", "Illustration", "Quotation", "Question", "Application"].includes(entry.kind) ? entry.kind : "Idea",
+    kind: captureKinds().includes(entry.kind) ? entry.kind : "Idea",
+    source:typeof entry.source==="string"?entry.source:"",
+    verified:entry.verified===true,pinned:!!entry.pinned,
+    uses:Array.isArray(entry.uses)?entry.uses:[],
     title: entry.title || "",
     body: entry.body || "",
     createdAt: entry.createdAt || now,
@@ -1189,7 +1210,7 @@ function fmtDuration(totalSeconds, withSeconds = false) {
 }
 
 function isPreachedSermon(sermon) {
-  return sermon.completed.length >= PHASES.length;
+  return sermon.preached || sermon.imported || sermon.completed.length >= PHASES.length;
 }
 
 function formatTime(iso) {
@@ -1227,11 +1248,19 @@ function expectedBlock(daysOut) {
 }
 
 function progressPct(sermon) {
+  if(!sermon.guided&&!isPreachedSermon(sermon))return Math.round(100*readinessAnswered(sermon)/READINESS_QUESTIONS.length);
   return Math.round((sermon.completed.length / PHASES.length) * 100);
 }
 
 function sermonStatus(sermon) {
   const days = daysUntil(sermon.date);
+  if(!sermon.guided && days!==null && !isPreachedSermon(sermon)){
+    const due=daysUntil(sermon.draftBy||defaultDraft(sermon.date));
+    const ready=progressPct(sermon)===100;
+    const written=sermon.worksheet["draft.finished"];
+    const key=ready||(written&&due>0)?"ahead":(!written&&due<0)||days<=0?"behind":"on-track";
+    return {days,expected:null,key,label:key==="behind"?"Behind":key==="ahead"?"Ahead":"On track"};
+  }
   const expected = expectedDone(days);
   if (expected === null) {
     return { label: "No date", key: "neutral", days, expected };
@@ -1256,6 +1285,9 @@ function loadingDots() {
 
 function render() {
   const active = getActive();
+  bindPulpit(active);
+  const shell=app.querySelector(".flow-shell");
+  const opened=[...app.querySelectorAll(".flow-shell details")].map(el=>el.open?el.querySelector("summary")?.textContent:null);
   // The theme lives on the root element too, so the page behind the app
   // (overscroll, scrollbars, the space under short pages) matches it.
   document.documentElement.dataset.theme = state.theme;
@@ -1311,6 +1343,7 @@ function render() {
   app.innerHTML = `
     <div class="pf-root" data-theme="${attr(state.theme)}">
       ${renderTopbar(active)}
+      <div class="flow-offline" data-offline role="status" ${navigator.onLine?"hidden":""}>Offline. Using the copy on this device. Reconnect before switching devices.</div>
       ${active && SERMON_VIEWS.has(state.view) && !ui.showNew ? renderSermonStrip(active) : ""}
       ${ui.banner ? `<div class="pf-banner">${escapeHtml(ui.banner)}</div>` : ""}
       ${renderEncourageCard()}
@@ -1320,6 +1353,10 @@ function render() {
   `;
   restoreFocus(focus);
   restoreScrolls();
+  const fresh=app.querySelector(".flow-shell");
+  if(shell&&fresh&&shell.dataset.sermon===fresh.dataset.sermon&&shell.dataset.stage===fresh.dataset.stage){
+    fresh.querySelectorAll("details").forEach((el,i)=>{if(opened[i]&&opened[i]===el.querySelector("summary")?.textContent)el.open=true;});
+  }
   applyPendingCaret();
   requestAnimationFrame(() => {
     const thread = document.querySelector("[data-thread]");
@@ -1355,6 +1392,7 @@ function captureFocus() {
   if (!element || !element.dataset?.action) return null;
   return {
     action: element.dataset.action,
+    field:["private","study","title","option","index","key"].map(k=>element.dataset[k]||"").join("|"),
     phase: element.dataset.phase || "",
     noteKey: element.dataset.noteKey || "",
     start: typeof element.selectionStart === "number" ? element.selectionStart : null,
@@ -1372,9 +1410,9 @@ function restoreFocus(focus) {
       );
     } else {
       const selector = `[data-action="${focus.action}"]${focus.phase ? `[data-phase="${focus.phase}"]` : ""}`;
-      element = document.querySelector(selector);
+      element=[...document.querySelectorAll(selector)].find(el=>["private","study","title","option","index","key"].map(k=>el.dataset[k]||"").join("|")===focus.field);
     }
-    if (!element) return;
+    if(!element||element.closest("details:not([open])"))return;
     element.focus({ preventScroll: true });
     if (focus.start !== null && typeof element.setSelectionRange === "function") {
       element.setSelectionRange(focus.start, focus.end ?? focus.start);
@@ -1396,7 +1434,12 @@ const pfMarkInkSvg = (size) =>
 const pfMarkSvg = (size) =>
   `<svg width="${size}" height="${size}" viewBox="0 0 128 128" fill="none" aria-hidden="true">${PF_MARK_PATHS}</svg>`;
 
-const BRAND_MARK_SVG = pfMarkInkSvg(22);
+const BRAND_MARKS = [
+  "<svg xmlns=\"http://www.w3.org/2000/svg\" role=\"img\" aria-label=\"Preach Flow Open Word\" width=\"28\" height=\"28\" viewBox=\"0 0 100 100\"><path fill=\"#ff953e\" d=\"M0 0H100V100H0Z\"/><g fill=\"#14171b\"><path d=\"M8 17Q30 18 48 33V80Q29 71 8 66ZM52 33Q70 18 92 17V66Q71 71 52 80ZM8 71Q24 75 48 84L47 89L8 77ZM52 84Q72 76 92 71V77L53 89Z\"/></g></svg>",
+  "<svg xmlns=\"http://www.w3.org/2000/svg\" role=\"img\" aria-label=\"Preach Flow Monogram\" width=\"28\" height=\"28\" viewBox=\"0 0 100 100\"><path fill=\"#ff953e\" d=\"M0 0H100V100H0Z\"/><g fill=\"#14171b\"><path d=\"M9 66L20 12H61C87 12 91 51 57 51H47L43 69H72L69 81H40L38 94H23L34 39H57Q68 39 68 31Q68 25 60 25H32L24 66ZM50 55Q71 55 79 50H92L89 64H48Z\"/></g></svg>",
+  "<svg xmlns=\"http://www.w3.org/2000/svg\" role=\"img\" aria-label=\"Preach Flow Pulpit\" width=\"28\" height=\"28\" viewBox=\"0 0 100 100\"><path fill=\"#ff953e\" d=\"M0 0H100V100H0Z\"/><g fill=\"#14171b\"><path d=\"M11 26L17 14Q37 12 49 24V29Q36 24 11 26ZM51 24Q62 12 83 14L89 26Q64 24 51 29Z\"/><path fill-rule=\"evenodd\" d=\"M6 31H94L90 39H83L73 91H27L17 39H10ZM46.5 42V51H35V58H46.5V83H53.5V58H65V51H53.5V42Z\"/></g></svg>",
+  "<svg xmlns=\"http://www.w3.org/2000/svg\" role=\"img\" aria-label=\"Preach Flow Spoken Word\" width=\"28\" height=\"28\" viewBox=\"0 0 100 100\"><path fill=\"#ff953e\" d=\"M0 0H100V100H0Z\"/><g fill=\"#14171b\"><path fill-rule=\"evenodd\" d=\"M22 15H78A14 14 0 0 1 92 29V64A14 14 0 0 1 78 78H35L15 93L19 78Q8 75 8 64V29A14 14 0 0 1 22 15ZM23 38V61H32V38ZM39 25V68H48V25ZM54 34V64H63V34ZM70 42V61H79V42Z\"/></g></svg>"
+];
 
 // Browser history mirrors the current view, so Back moves between app
 // pages instead of ejecting to the marketing homepage.
@@ -1463,7 +1506,7 @@ function renderSermonStrip(active) {
   const status = sermonStatus(active);
   const days = status.days;
   const daysValue = days === null ? "No date" : days < 0 ? `${Math.abs(days)} days` : `${days} days`;
-  const daysLabel = days === null ? "not scheduled" : days < 0 ? "days ago" : "until Sunday";
+  const daysLabel = days === null ? "not scheduled" : days < 0 ? "days ago" : `until ${preachDay(active)}`;
   const cell = (label, value, extra = "") =>
     `<div class="pf-meta-cell">
       <span class="pf-meta-label">${escapeHtml(label)}</span>
@@ -1535,7 +1578,7 @@ function renderTopbar(active) {
   return `
     <header class="pf-topbar">
       <button class="pf-brand" type="button" data-view="home" aria-label="PreachFlow home">
-        <span class="pf-brand-mark">${BRAND_MARK_SVG}</span>
+        <span class="pf-brand-mark">${BRAND_MARKS[state.preachingProfile.mark]||BRAND_MARKS[0]}</span>
         <span class="pf-brand-text">Preach <span>Flow</span></span>
       </button>
       <nav class="pf-nav">
@@ -1623,7 +1666,7 @@ function renderSigninSide() {
   return `
     <div class="pf-signin-side">
       <div class="pf-signin-side-top">
-        <span class="pf-brand-mark">${BRAND_MARK_SVG}</span>
+        <span class="pf-brand-mark">${BRAND_MARKS[state.preachingProfile.mark]||BRAND_MARKS[0]}</span>
         <span class="pf-brand-text">Preach <span>Flow</span></span>
       </div>
       <h2 class="pf-signin-hero">From the text<br>to the <span>pulpit</span>.</h2>
@@ -1734,7 +1777,7 @@ const PROFILE_OPTIONS = {
   context: ["Sunday gathering", "Midweek service", "Students", "Groups", "Church plant", "Conference", "Devotional", "Other"],
   cadence: ["Weekly", "Most weeks", "Monthly", "Occasional", "Seasonal"],
   day: ["Sunday", "Wednesday", "Other"],
-  format: ["Full manuscript", "Detailed outline", "Hybrid notes", "Bullet notes"],
+  format: ["Full manuscript","Detailed outline","Preaching notes","No notes","Hybrid notes","Bullet notes"],
   deliverable: ["Sermon manuscript", "Preaching notes", "Teaching guide", "Devotional", "Group guide"],
   seriesBehavior: ["Standalone sermon", "Series-based", "Book-by-book", "Topical series", "Church calendar"],
   style: ["Expositional", "Textual", "Narrative", "Doctrinal", "Topical", "Mixed"],
@@ -2008,7 +2051,8 @@ function renderProfileDefaultsTab() {
     ${profileSection("Sermon defaults", "Prefilled when you start a sermon - always editable per sermon.", `
       <div class="pf-form-grid">
         ${profileInput("translation", "Preferred Bible translation", "e.g. ESV, CSB, NIV, KJV")}
-        ${profileInput("length", "Default sermon length (minutes)", "40")}
+        ${profileInput("length", "Default sermon length (minutes)", "42")}
+        ${profileInput("maximum", "Maximum minutes", "45")}
         ${profileSelect("format", "Default sermon format", PROFILE_OPTIONS.format)}
         ${profileSelect("deliverable", "Default deliverable", PROFILE_OPTIONS.deliverable)}
         ${profileSelect("seriesBehavior", "Default series behavior", PROFILE_OPTIONS.seriesBehavior)}
@@ -2048,6 +2092,8 @@ function renderProfileDefaultsTab() {
 
 function renderProfileAccountTab(active) {
   return `
+    <h3>App logo</h3><div class="flow-marks" role="group" aria-label="App logo">
+    ${["01 Open Word","02 Monogram","03 Pulpit","04 Spoken Word"].map((label,i)=>`<button class="pf-btn" data-action="flow-mark" data-index="${i}" aria-pressed="${state.preachingProfile.mark===i}">${BRAND_MARKS[i]}${label}</button>`).join("")}</div>
     ${profileSection("Account", "Identity, sign-in, security, integrations, and settings live here - your Preaching Profile is about your workflow.", `
       <div class="pf-account-row">
         <div style="flex:1;">
@@ -2118,9 +2164,9 @@ function renderHome(active) {
   const phase = active ? getPhase(active) : null;
   const days = status?.days;
   const daysLine =
-    days === null || days === undefined ? "" : days < 0 ? `preached ${Math.abs(days)} day${Math.abs(days) === 1 ? "" : "s"} ago` : days === 0 ? "preaching today" : `${days} day${days === 1 ? "" : "s"} to Sunday`;
+    days === null || days === undefined ? "" : days < 0 ? `preached ${Math.abs(days)} day${Math.abs(days) === 1 ? "" : "s"} ago` : days === 0 ? "preaching today" : `${days} day${days === 1 ? "" : "s"} to ${preachDay(active)}`;
   const directions = [
-    ["new-sermon", "action", "Start a new sermon", "Begin at Plan & Pray with a fresh text."],
+    ["new-sermon", "action", "Start a new sermon", "Set a passage, date and preaching format."],
     ["library", "view", "Sermon Library", "Everything you've preached - searchable and editable."],
     ["pipeline", "view", "Pipeline", "Every sermon in motion, and where each one stands."],
     ["impact", "view", "Ministry response", "Impact Plan, shepherding, and the Discipleship Pack."],
@@ -2142,7 +2188,7 @@ function renderHome(active) {
           <div class="pf-home-continue-info">
             <span class="pf-eyebrow">Continue where you left off</span>
             <h2 class="pf-home-passage">${escapeHtml(active.passage || "Untitled sermon")}${active.title ? ` - ${escapeHtml(active.title)}` : ""}</h2>
-            <p class="pf-helper" style="margin-top:4px;">${escapeHtml([phase ? `In ${phase.name}` : "", daysLine, `${progressPct(active)}% ready`].filter(Boolean).join(" · "))}</p>
+            <p class="pf-helper" style="margin-top:4px;">${escapeHtml([phase ? `In ${active.guided?phase.name:currentStage(active).label}` : "", daysLine, !active.imported?draftLabel(active):"", `${progressPct(active)}% ready`].filter(Boolean).join(" · "))}</p>
           </div>
           <div class="pf-home-continue-actions">
             ${active.imported ? `<button class="pf-btn pf-btn-primary" data-view="editor">Open Editor</button>` : `<button class="pf-btn pf-btn-primary" data-view="workspace">Open Workspace</button>
@@ -2341,10 +2387,10 @@ function nextPreachingDate() {
 
 // The sermon form's deliverable is manuscript-or-notes; map the profile's
 // richer format preference onto it.
-function profileDefaultFormat() {
-  return state.preachingProfile.format === "Full manuscript" || !state.preachingProfile.format
-    ? "Full manuscript"
-    : "Preaching notes";
+function profileDefaultFormat(){
+  const p=state.preachingProfile;
+  if(["Detailed outline","No notes"].includes(p.format))return p.format;
+  return (p.format&&p.format!=="Full manuscript")||p.deliverable==="Preaching notes"?"Preaching notes":"Full manuscript";
 }
 
 function renderNewSermon() {
@@ -2361,7 +2407,7 @@ function renderNewSermon() {
           <div class="pf-field full">
             <label class="pf-label" for="new-passage">Passage</label>
             <input id="new-passage" class="pf-input" name="passage" data-action="new-passage" value="${attr(ui.newPassage || "")}" placeholder="Ephesians 3:1-13" required />
-            ${bibleBooks.length ? `<p class="pf-helper" style="margin:10px 0 6px;">Type it, or choose it here.</p>${renderPassagePicker("new", ui.newPassage || "")}` : ""}
+            <div id="new-picker">${renderPassagePicker("new",ui.newPassage||"")}</div>
           </div>
           <div class="pf-field full">
             <label class="pf-label" for="new-title">Working title</label>
@@ -2373,19 +2419,17 @@ function renderNewSermon() {
           </div>
           <div class="pf-field">
             <label class="pf-label" for="new-length">Length (min)</label>
-            <input id="new-length" class="pf-input" name="length" inputmode="numeric" value="${attr(state.preachingProfile.length || DEFAULT_DRAFT.length)}" />
+            <input type="number" min="1" max="600" required id="new-length" class="pf-input" name="length" inputmode="numeric" value="${attr(state.preachingProfile.length || DEFAULT_DRAFT.length)}" />
           </div>
           <div class="pf-field">
             <label class="pf-label" for="new-series">Series</label>
-            <input id="new-series" class="pf-input" name="series" placeholder="Family Matters" />
+            <input list="flow-series" id="new-series" class="pf-input" name="series" placeholder="Family Matters" />
           </div>
           <div class="pf-field">
             <label class="pf-label" for="new-format">Deliverable</label>
-            <select id="new-format" class="pf-select" name="format">
-              <option ${profileDefaultFormat() === "Full manuscript" ? "selected" : ""}>Full manuscript</option>
-              <option ${profileDefaultFormat() === "Preaching notes" ? "selected" : ""}>Preaching notes</option>
-            </select>
+            <select id="new-format" class="pf-select" name="format">${formatOptions(profileDefaultFormat())}</select>
           </div>
+          ${scheduleFields()}
         </div>
         <div class="pf-form-actions">
           <button class="pf-btn pf-btn-primary" type="submit">Begin prep</button>
@@ -2404,7 +2448,7 @@ const PIPELINE_FILTERS = [
 ];
 
 function cardStatus(sermon) {
-  if (sermon.completed.length >= PHASES.length) {
+  if (isPreachedSermon(sermon)) {
     return { key: "done", label: "Preached", days: daysUntil(sermon.date) };
   }
   const status = sermonStatus(sermon);
@@ -2413,7 +2457,8 @@ function cardStatus(sermon) {
 }
 
 function sermonMovementLabel(sermon) {
-  if (sermon.completed.length >= PHASES.length) return "Delivered";
+  if(!sermon.guided&&!isPreachedSermon(sermon))return currentStage(sermon).label;
+  if (isPreachedSermon(sermon)) return "Delivered";
   if (!sermon.completed.length && sermon.activePhase === "plan") return "Not started";
   const phase = PHASES.find((item) => item.id === sermon.activePhase) || PHASES[0];
   return BLOCKS[phase.block].label;
@@ -2773,6 +2818,10 @@ function readerAtEnd() {
 // Book / chapter / verse selects, so a passage can be chosen as well as typed.
 // The same picker serves the reader and the new-sermon form; the scope tells
 // the change handler where the chosen reference should land.
+function refreshNewPicker(){
+  const el=document.getElementById("new-picker");
+  if(el)el.innerHTML=renderPassagePicker("new",ui.newPassage||"");
+}
 function renderPassagePicker(scope, reference) {
   if (!bibleBooks.length) return "";
   const parsed = parseBibleRef(reference || "");
@@ -2835,7 +2884,8 @@ async function applyPickedPassage(scope, reference) {
   if (parsed) await loadVerseCount(parsed.book, parsed.chapter);
   if (scope === "new") {
     ui.newPassage = reference;
-    render();
+    const input=document.getElementById("new-passage");if(input)input.value=reference;
+    refreshNewPicker();
     return;
   }
   readerSetReference(reference);
@@ -2889,7 +2939,8 @@ function renderReaderPanel() {
         <div class="pf-modal-actions">
           <button class="pf-btn pf-btn-primary" data-action="reader-copy" ${reader.verses.length ? "" : "disabled"}>Copy passage</button>
           ${reader.target === "pm" ? `<button class="pf-btn" data-action="reader-to-map" ${reader.verses.length ? "" : "disabled"}>Load into the Passage Map</button>` : ""}
-          ${reader.target === "work" ? `<button class="pf-btn" data-action="reader-insert" ${reader.verses.length ? "" : "disabled"}>Insert into my work</button>` : ""}
+          ${reader.target==="study"?`<button class="pf-btn" data-action="reader-study" ${reader.verses.length?"":"disabled"}>Add to study notes</button>`:""}
+          ${reader.target === "work" ? `<button class="pf-btn" data-action="reader-insert" ${reader.verses.length ? "" : "disabled"}>Insert into sermon</button>` : ""}
           <button class="pf-btn pf-btn-ghost" data-action="reader-close">Close</button>
         </div>
       </div>
@@ -3149,6 +3200,7 @@ function pulpitSections(sermon) {
   const html = sanitizeRichHtml(phaseNoteHtml(sermon, manuscriptPhaseDef()));
   const template = document.createElement("template");
   template.innerHTML = html;
+  if(sermon.hideOptional)trimOptional(template.content);
   const raw = [];
   let current = { title: "", nodes: [] };
   for (const node of [...template.content.childNodes]) {
@@ -3171,15 +3223,15 @@ function pulpitSections(sermon) {
       };
     })
     .filter((section) => section.title.trim() || richHtmlToText(section.html));
-  if (sections.length) return sections;
-  const movements = (sermon.outline || []).filter((movement) => movement.title.trim());
+  if(sections.length||(sermon.hideOptional&&richHtmlToText(html).trim()))return sections;
+  const movements=(sermon.outline||[]).filter(m=>m.title.trim()&&(!sermon.hideOptional||!optionalText(m.title)));
   if (movements.length) {
     return movements.map((movement) => ({
       title: movement.title,
       html: [
         movement.sub ? `<p>${escapeHtml(movement.sub)}</p>` : "",
         ...(movement.parts || [])
-          .filter((part) => part.text.trim())
+          .filter(part=>part.text.trim()&&(!sermon.hideOptional||!optionalText(part.text)))
           .map((part) => `<p><strong>${escapeHtml(OUTLINE_PART_KINDS.find(([key]) => key === part.kind)?.[1] || part.kind)}:</strong> ${escapeHtml(part.text)}</p>`),
       ].join(""),
     }));
@@ -3215,7 +3267,7 @@ function renderPulpitAids(aid) {
     `<button class="pf-pulpit-btn" data-action="pulpit-aid" data-aid="${key}" aria-pressed="${key === aid}">${label}</button>`).join("")}</div>`;
 }
 function renderRecallPulpit(active, aid) {
-  const cues = memoryCues(active);
+  const cues = cueList(active);
   const index = Math.max(0, Math.min(ui.pulpit.cue || 0, cues.length - 1));
   const cue = cues[index];
   const hint = Boolean(ui.pulpit.hint);
@@ -3224,15 +3276,20 @@ function renderRecallPulpit(active, aid) {
     <header class="pf-pulpit-bar"><button class="pf-pulpit-btn" data-action="pulpit-exit">Exit</button>${renderPulpitAids(aid)}</header>
     <main class="pf-recall-body">
       <div class="pf-recall-timer" role="timer" data-practice-timer>${fmtClock(ui.practice.seconds)}</div>
-      <p>Target: ${Number(active.length) || 40} min</p>
+      <p>Target ${Number(active.length)||42} min · Limit ${active.maximum} min</p>
+      <p class="flow-pace" data-flow-pace>${timeAdvice(active,ui.practice.seconds)}</p>
+      ${ui.pulpit.weakOnly?"<p>Practicing weak cues</p>":""}
       <button class="pf-pulpit-btn pf-pulpit-start" data-action="practice-toggle">${ui.practice.running ? "Pause timer" : ui.practice.seconds ? "Resume timer" : "Start timer"}</button>
+      <div class="pf-recall-controls">${timerActions()}
+      ${memoryCues(active).some(c=>c.optional)?`<button class="pf-pulpit-btn" data-action="flow-optional">${active.hideOptional?"Show":"Hide"} IF TIME</button>`:""}</div>
       ${cue ? `<section aria-label="Memory cue">
         ${showCue ? `<small>Cue ${index + 1} of ${cues.length}</small><h2>${escapeHtml(cue.hint)}</h2>
           ${hint ? `<p class="pf-recall-wording">${escapeHtml(cue.text)}</p>` : '<p>Say it in your own words first.</p>'}` : ""}
         <div class="pf-recall-controls">
-          ${showCue && cues.length > 1 ? `<button class="pf-pulpit-btn" data-action="pulpit-memory-step" data-delta="-1" ${index ? "" : "disabled"}>Previous</button>` : ""}
+          ${cues.length > 1 ? `<button class="pf-pulpit-btn" data-action="pulpit-memory-step" data-delta="-1" ${index ? "" : "disabled"}>Previous</button>` : ""}
           <button class="pf-pulpit-btn" data-action="pulpit-rescue">${hint ? "Hide hint" : "Show hint"}</button>
-          ${showCue && cues.length > 1 ? `<button class="pf-pulpit-btn" data-action="pulpit-memory-step" data-delta="1" ${index + 1 < cues.length ? "" : "disabled"}>Next</button>` : ""}
+          ${showCue?`<button class="pf-pulpit-btn" data-action="flow-weak" data-id="${attr(cue.id)}">${cue.weak?"Learned ✓":"Needs work"}</button>`:""}
+          ${cues.length > 1 ? `<button class="pf-pulpit-btn" data-action="pulpit-memory-step" data-delta="1" ${index + 1 < cues.length ? "" : "disabled"}>Next</button>` : ""}
         </div>
       </section>` : aid === "cues" ? '<p>No cues yet. Make one from a note in the Notes Inbox.</p>' : ""}
     </main>
@@ -3253,6 +3310,7 @@ function renderPulpitView(active) {
           <div style="margin-top:14px;display:flex;gap:8px;justify-content:center;flex-wrap:wrap;">
             <button class="pf-btn pf-btn-primary" data-view="editor">Write the manuscript</button>
             <button class="pf-btn" data-action="pulpit-aid" data-aid="none">Use no notes</button>
+            ${active.hideOptional?`<button class="pf-btn" data-action="flow-optional">Show IF TIME</button>`:""}
             <button class="pf-btn" data-view="workspace">Back to the Workspace</button>
           </div>
         </div>
@@ -3285,7 +3343,10 @@ function renderPulpitView(active) {
         </div>
       </header>
 
-      ${renderPulpitAids("text")}
+      <div class="flow-reader-bar">${renderPulpitAids("text")}
+        <button class="pf-pulpit-btn" data-action="flow-optional">${active.hideOptional?"Show":"Hide"} IF TIME</button>
+        ${prefs.showTimer?`<span class="flow-pace" data-flow-pace>${timeAdvice(active,ui.practice.seconds)} · Limit ${active.maximum} min</span>`:""}
+      </div>
       ${ui.pulpit.showSettings ? renderPulpitSettings(prefs) : ""}
       ${prefs.showProgress ? `<div class="pf-pulpit-progress" aria-hidden="true"><i style="width:${Math.round(((index + 1) / sections.length) * 100)}%"></i></div>` : ""}
 
@@ -3333,10 +3394,10 @@ function renderPulpitView(active) {
           prefs.showTimer
             ? `
           <div class="pf-pulpit-timing">
-            <button class="pf-pulpit-btn pf-pulpit-start ${ui.practice.running ? "" : "go"}" data-action="practice-toggle" title="Shortcut: T">${ui.practice.running ? "Pause" : "▶ Preach"}</button>
+            <button class="pf-pulpit-btn pf-pulpit-start ${ui.practice.running ? "" : "go"}" data-action="practice-toggle" title="Shortcut: T">${ui.practice.running ? "Pause" :ui.practice.seconds?"Resume":"Start"}</button>
             <button class="pf-pulpit-timer ${over ? "over" : ""}" data-action="practice-toggle" data-practice-timer title="${ui.practice.running ? "Pause" : "Start"} (T)">${fmtClock(ui.practice.seconds)}</button>
             <span class="pf-pulpit-meta"><span data-pulpit-clock>${fmtWallClock(new Date())}</span>${target ? ` · target ${target} min${pulpitTargetEnd(active) ? ` · ends ${pulpitTargetEnd(active)}` : ""}` : ""}</span>
-            <button class="pf-pulpit-btn" data-action="practice-reset" ${ui.practice.seconds ? "" : "disabled"} aria-label="Reset timer">↺</button>
+            ${timerActions()}
           </div>`
             : ""
         }
@@ -3416,6 +3477,8 @@ function librarySermons() {
 
 function librarySearchText(sermon) {
   return [
+    phaseNoteText(sermon,manuscriptPhaseDef()),
+    ...sermon.outline.flatMap(p=>[p.title,p.sub,...p.parts.map(part=>part.text)]),
     sermon.passage,
     passageBook(sermon.passage)?.name,
     sermon.title,
@@ -3683,7 +3746,7 @@ function renderPipelineSermons() {
           ? `<div class="pf-table">
               <div class="pf-row pf-row-head">
                 <span>Passage / Series</span>
-                <span class="pf-row-hide">Sunday</span>
+                <span class="pf-row-hide">Preach date</span>
                 <span class="pf-row-hide">Movement</span>
                 <span class="pf-row-hide">Progress</span>
                 <span class="pf-row-status">Status</span>
@@ -3831,10 +3894,304 @@ function getPhaseFocusNotesText(sermon, phase) {
 const SVG_CHECK = (size, stroke) =>
   `<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="#20242A" stroke-width="${stroke}" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6 9 17l-5-5"/></svg>`;
 
+// A sermon can use this short path or the original detailed guide interchangeably.
+const STAGES = [
+  {label:"Study", ids:["plan","immersion","passagemap","exegesis","meditation","commentary"], title:"Listen to the text", lead:"Trace the author’s thought. What changes, repeats or surprises you?"},
+  {label:"Shape", ids:["aim","gospel","structure","application","invitation"], title:"Shape the message", lead:"Follow the passage’s logic. Let each point finish the thought before it."},
+  {label:"Write", ids:["manuscript","introtitle"], title:"Find your words", lead:"A few cues, an outline or every word. Write only what will help you preach."},
+  {label:"Rehearse", ids:["delivery","readiness","heart"], title:"Preach it aloud", lead:"Start with your text, move to cues, then try a run with just the clock."}
+];
+function currentStage(s) {return STAGES.find(stage=>stage.ids.includes(s.activePhase)) || STAGES[0];}
+function preachDay(s) {return s.date?new Date(s.date+"T12:00:00").toLocaleDateString("en-US",{weekday:"long"}):"preaching";}
+function localDay(d){return [d.getFullYear(),String(d.getMonth()+1).padStart(2,"0"),String(d.getDate()).padStart(2,"0")].join("-");}
+function defaultDraft(day) {
+  if(!day || isNaN(Date.parse(day)))return "";
+  const d=new Date(day+"T12:00:00");
+  d.setDate(d.getDate()-(d.getDay()===0?3:Math.max(1,d.getDay()-4)));
+  const deadline=[localDay(d),localDay(new Date())].sort().pop();
+  return deadline>day?day:deadline;
+}
+function draftLabel(s){
+  if(s.worksheet["draft.finished"])return "Draft ready";
+  const due=s.draftBy||defaultDraft(s.date);
+  if(!due)return "Set draft date";
+  return daysUntil(due)===0?"Draft due today":(daysUntil(due)<0?"Overdue · ":"Draft by ")+fmtDate(due);
+}
+function scheduleFields(s){
+  const date=s?.date??nextPreachingDate(), min=Number(s?.length||state.preachingProfile.length)||42;
+  const cap=Math.max(min,Number(s?.maximum||state.preachingProfile.maximum)||45);
+  return `<label class="pf-field"><span class="pf-label">Draft deadline</span>
+    <input class="pf-input" type="date" id="flow-due" name="draftBy" max="${attr(date)}" value="${attr(s?.draftBy||defaultDraft(date))}"></label>
+    <label class="pf-field"><span class="pf-label">Maximum minutes</span>
+    <input class="pf-input" type="number" required id="flow-max" name="maximum" min="${min}" max="600" value="${cap}"></label>
+    <datalist id="flow-series">${[...new Set(state.sermons.map(s=>s.series.trim()).filter(Boolean))].map(name=>`<option value="${attr(name)}"></option>`).join("")}</datalist>`;
+}
+function formatOptions(format){
+  return ["Full manuscript","Preaching notes","Detailed outline","No notes"].map(v=>`<option ${v===format?"selected":""}>${v}</option>`).join("");
+}
+function flowSwitch(s){
+  return `<div class="flow-switch"><button class="pf-btn" data-action="flow-details">${escapeHtml(draftLabel(s))} · Edit</button>
+   <button class="pf-btn pf-btn-ghost" data-action="flow-guide">${s.guided?"Back to four stages":"Detailed guide"}</button></div>`;
+}
+function reflectionEditor(s,id){
+  return `<div class="flow-block"><label class="pf-label" for="private-${id}">Private reflection</label>
+    <p class="pf-helper">Kept out of the sermon, Guide, share links and sermon exports. Select the words you want to copy.</p>
+    <textarea class="pf-input" id="private-${id}" rows="5" data-action="flow-input" data-private="${id}" placeholder="What is God showing me personally?">${escapeHtml(s.reflections[id])}</textarea>
+    <button class="pf-btn" data-action="flow-promote" data-private="${id}">Copy to sermon…</button></div>`;
+}
+function previousInSeries(s){
+  const key=s.series.trim().toLowerCase();
+  if(!key)return "";
+  const prev=state.sermons.filter(p=>p.id!==s.id && p.series.trim().toLowerCase()===key && (p.date && (!s.date||p.date<s.date) || !p.date&&isPreachedSermon(p)))
+    .sort((a,b)=>b.date.localeCompare(a.date))[0];
+  if(!prev)return "";
+  const idea=worksheetValue(prev,"aim","burden")||phaseNoteText(prev,manuscriptPhaseDef()).slice(0,275);
+  const response=worksheetValue(prev,"aim","purpose");
+  return `<details class="flow-fold"><summary>Previous in series · ${escapeHtml(prev.passage)}</summary>
+    <b>${escapeHtml([prev.title,fmtDate(prev.date)].filter(Boolean).join(" · "))}</b><p>${escapeHtml(idea)}</p>
+    ${response?`<p>Response · ${escapeHtml(response)}</p>`:""}<p>How does this week’s passage carry that thought forward?</p></details>`;
+}
+function flowField(s,phase,key,label,hint){
+  return `<label class="flow-field"><span class="pf-label">${label}</span><textarea rows="2" class="pf-input" data-action="worksheet-field" data-phase="${phase}" data-key="${key}" placeholder="${attr(hint)}">${escapeHtml(worksheetValue(s,phase,key))}</textarea></label>`;
+}
+function flowChoices(s){
+  return [["burden","Main idea","One sentence about what God has done, clear on one hearing."],["fallen","Tension","Name the problem the text exposes."],["purpose","Take-home line","What concrete step could someone take today?"],["title","Title","An everyday phrase that invites curiosity."]].map(([key,label,hint])=>`
+    <div class="flow-choice">${key==="title"?`<label class="flow-field"><span class="pf-label">Title</span><input class="pf-input" data-action="flow-input" data-title="true" value="${attr(s.title)}" placeholder="${hint}"></label>`:flowField(s,"aim",key,label,hint)}
+    <details><summary>Compare your wording</summary><p class="pf-helper">Read them aloud. Choose the clearest wording that is faithful to this passage.</p>
+    ${[0,1,2,3].map(i=>`<div class="flow-option"><input class="pf-input" data-action="flow-input" data-option="${key}" data-index="${i}" aria-label="${label} option ${i+1}" value="${attr(s.alternatives[key]?.[i]||"")}" placeholder="Option ${i+1}"><button class="pf-btn" data-action="flow-select" data-key="${key}" data-index="${i}">Use ${i+1}</button></div>`).join("")}</details></div>`).join("");
+}
+function draftPreview(s){
+  if(!s.outline.some(p=>p.title)&&!worksheetValue(s,"aim","burden")&&!worksheetValue(s,"introtitle","intro"))return "";
+  return `<details class="flow-fold"><summary>Preview your outline as a draft</summary><div class="flow-preview">${assembleManuscriptDraft(s)}</div><button class="pf-btn pf-btn-primary" data-action="flow-assemble">Append preview to sermon</button></details>`;
+}
+function flowCues(s){
+  return `<section class="flow-block"><h3>Memory cues</h3>
+    ${memoryCues(s).map((c,i)=>`<div class="flow-cue"><strong>${i+1}. ${c.optional?"IF TIME · ":""}${escapeHtml(c.hint)}</strong>
+    <button class="pf-btn" data-action="flow-weak" aria-pressed="${!!c.weak}" data-id="${attr(c.id)}">${c.weak?"Needs work ✓":"Needs work"}</button>
+    <button class="pf-btn" data-action="flow-remove" aria-label="Remove cue ${i+1}" data-id="${attr(c.id)}">×</button></div>`).join("")}
+    <form class="flow-cue-form" data-form="flow-cue">
+      <input name="hint" class="pf-input" placeholder="Cue, e.g. The light switch" aria-label="Memory cue" maxlength="90" required>
+      <textarea name="body" class="pf-input" rows="2" aria-label="Reveal on request" placeholder="What do you want to remember?" required></textarea>
+      <label><input type="checkbox" name="optional"> IF TIME</label><button class="pf-btn">Add cue</button>
+    </form></section>`;
+}
+function addFlowCue(form){
+  const s=getActive(), data=new FormData(form);
+  const hint=data.get("hint").trim(), text=data.get("body").trim();
+  if(!s||!hint||!text)return;
+  s.delivery.memoryCues=[...memoryCues(s),{id:genId(),hint,text,optional:data.has("optional")||optionalText(hint)}];
+  updateActive({delivery:s.delivery});render();
+}
+function legacyWarning(s){
+  return s.reviewLegacy?`<div class="flow-alert">Older versions may have included private reflections in this manuscript. Check the text before sharing.
+    <button class="pf-btn" data-view="editor">Review text</button><button class="pf-btn" data-action="flow-reviewed">I checked it</button></div>`:"";
+}
+function renderFlow(s){
+  const stage=currentStage(s),idx=STAGES.indexOf(stage),next=idx===1&&s.format==="No notes"?3:idx+1;
+  const filed=matchingCaptures(state.journalEntries.filter(e=>e.sermonId===s.id),"");
+  const ready=s.practice.lastSeconds;
+  const bible=`data-action="reader-open" data-target="${idx===0?"study":"work"}" data-reference="${attr(s.passage)}"`;
+  const draft=`<button class="pf-btn" data-action="flow-draft">${s.worksheet["draft.finished"]?"Draft ready ✓ · Undo":s.format==="No notes"?"Mark cues ready":"Mark draft ready"}</button>`;
+  let main="";
+  if(idx===0){
+    main=`<div class="flow-actions"><button class="pf-btn pf-btn-primary" ${bible}>Read passage</button><button class="pf-btn" data-view="map">Map the passage</button></div>
+      ${previousInSeries(s)}
+      <label class="flow-field"><span class="pf-label">Study notes</span>
+        <textarea rows="7" class="pf-input" data-action="flow-input" data-study="true" placeholder="Context, key words, the flow of the argument and questions to investigate…">${escapeHtml(s.studyNotes)}</textarea></label>
+      <details class="flow-fold"><summary>Personal meditation · private</summary>${reflectionEditor(s,"meditation")}</details>
+      <details class="flow-fold"><summary>Study resources</summary>${renderResourcesCard(s,PHASES.find(p=>p.id==="exegesis"))}</details>`;
+  }else if(idx===1){
+    main=`${previousInSeries(s)}${flowChoices(s)}${renderOutlineCard(s,{id:"structure"})}
+      <details class="flow-fold"><summary>Christ, application and response</summary>${renderWorksheetCard(s,{id:"gospel"})}${renderApplicationCard(s,{id:"application"})}
+      ${flowField(s,"close","response","Response and invitation","Name the decision, then extend the gospel invitation.")}</details>`;
+  }else if(idx===2){
+    main=`${previousInSeries(s)}<details class="flow-fold"><summary>Opening, transitions and close</summary>
+      ${flowField(s,"introtitle","intro","Opening","Raise tension in 15 seconds. Connect the series, state the main idea and pray.")}
+      ${flowField(s,"introtitle","transition","First transition","Write the exact words that take us into the text.")}
+      ${flowField(s,"close","response","Response and invitation","Make Christ the hero. Give a next step and close with the gospel invitation.")}</details>
+      ${draftPreview(s)}<p class="pf-helper">Start an optional paragraph with <b>IF TIME:</b> to hide it in the pulpit.</p>
+      ${renderWriterCard(s,manuscriptPhaseDef())}${draft}`;
+  }else{
+    main=`<div class="flow-actions"><button class="pf-btn pf-btn-primary" data-view="pulpit">Open Pulpit</button>
+      <button class="pf-btn" data-action="flow-recall">Practice cues</button><button class="pf-btn" data-action="flow-silent">No notes</button>
+      ${memoryCues(s).some(c=>c.weak)?'<button class="pf-btn" data-action="flow-weak-only">Practice weak cues</button>':""}</div>
+      <p class="pf-helper">Aim for ${Number(s.length)||42} min · Limit ${s.maximum} min${ready?` · Last run ${fmtClock(ready)} · ${timeAdvice(s,ready)}`:""}</p>
+      ${draft}${flowCues(s)}${renderReadinessCard(s,PHASES.find(p=>p.id==="readiness"))}
+      <details class="flow-fold"><summary>Heart prep · private</summary>${reflectionEditor(s,"heart")}</details>`;
+  }
+  return `<div class="flow-shell" data-sermon="${attr(s.id)}" data-stage="${idx}"><nav class="flow-stages" aria-label="Sermon preparation">
+    ${STAGES.map((x,i)=>`<button class="pf-move-tab ${idx===i?"active":""}" data-action="flow-stage" data-index="${i}" aria-current="${idx===i?"step":"false"}"><span class="pf-move-num">0${i+1}</span>${x.label}</button>`).join("")}</nav>
+    <div class="flow-body"><main class="flow-main">${flowSwitch(s)}<h1 class="flow-heading">${stage.title}</h1><p class="flow-lead">${stage.lead}</p>
+    ${legacyWarning(s)}${main}
+    ${idx<3?`<div class="flow-actions"><button class="pf-btn pf-btn-primary" data-action="flow-stage" data-index="${next}">Continue to ${STAGES[next].label} →</button></div>`:""}</main>
+    <aside class="flow-side"><section class="flow-block"><div class="flow-title"><h3>${escapeHtml(s.passage)}</h3><button class="pf-btn" ${bible}>Bible</button></div>
+      <p>${escapeHtml(s.format)} · ${Number(s.length)||42} min</p><p>${escapeHtml(s.date?fmtDate(s.date):"Unscheduled")}</p>
+      <p>${readinessAnswered(s)} of ${READINESS_QUESTIONS.length} readiness checks</p>
+      <button class="pf-btn" data-action="flow-stage" data-index="3">Review readiness</button></section>
+      <section class="flow-block"><div class="flow-title"><h3>Sermon notes</h3><button class="pf-btn" data-action="capture-open">+ Note</button></div>
+      ${filed.length?filed.map(e=>`<details class="flow-fold"><summary>${escapeHtml(e.kind)} · ${escapeHtml(e.body.slice(0,45))}</summary><p class="flow-text">${escapeHtml(e.body)}</p></details>`).join(""):'<p class="pf-helper">File a thought here while you study. It stays outside the manuscript until you add it.</p>'}
+      <button class="pf-btn" data-action="flow-notes">Organize notes</button></section>
+      ${idx>0&&s.studyNotes?`<details class="flow-fold"><summary>Study notes</summary><p class="flow-text">${escapeHtml(s.studyNotes)}</p></details>`:""}
+      <details class="flow-fold"><summary>Go to a guided phase</summary>${PHASES.map(p=>`<button class="pf-btn" data-action="set-phase" data-phase="${p.id}">${escapeHtml(p.name)}</button>`).join("")}</details>
+      ${!isPreachedSermon(s)?'<button class="pf-btn" data-action="mark-preached">Mark as preached</button>':'<button class="pf-btn" data-action="open-debrief">Debrief</button>'}
+    </aside></div></div>`;
+}
+
+
+function elapsed(){
+  return ui.practice.running?Math.max(0,Math.floor((Date.now()-Date.parse(ui.pulpit.startedAt))/1000)):ui.practice.seconds;
+}
+function stashClock(){
+  if(ui.practice.key)try{sessionStorage.setItem(ui.practice.key,String(elapsed()));}catch{}
+}
+window.addEventListener("pagehide",stashClock);
+function bindPulpit(s){
+  const key=s&&["practice","pulpit"].includes(state.view)?"pf:clock:"+(ui.auth.user?.id||"local")+":"+s.id:"";
+  if(key===(ui.practice.key||""))return;
+  stashClock();
+  if(ui.practice.key)releasePracticeWakeLock();
+  let seconds=0;
+  if(key)try{seconds=Math.max(0,Number(sessionStorage.getItem(key))||0);}catch{}
+  ui.practice={running:false,seconds,key};
+  Object.assign(ui.pulpit,{section:0,startedAt:"",showSettings:false,cue:0,hint:false,weakOnly:!!ui.nextWeak,aid:key?(s.pulpitAid||(s.format==="No notes"?"none":"")):""});
+  ui.nextWeak=false;
+}
+function timeAdvice(s,sec){
+  if(sec>=s.maximum*60)return "Limit reached";
+  if(sec>=Number(s.length)*60)return "Target reached";
+  return fmtClock(Number(s.length)*60-sec)+" to target";
+}
+function cueList(s){
+  return memoryCues(s).filter(c=>(!ui.pulpit.weakOnly||c.weak)&&(!s.hideOptional||!c.optional));
+}
+function timerActions(){
+  return `<button class="pf-pulpit-btn" data-action="flow-new-run">New run</button><button class="pf-pulpit-btn" data-action="flow-finish">Finish run</button>`;
+}
+function optionalText(t){return /^\s*(?:(?:Point \d+|Illustration|Application|Transition|Explanation):\s*)?\[?IF TIME\b\]?\s*[:\-–]?/i.test(t);}
+function trimOptional(root){
+  let skip=false;
+  for(const node of [...root.childNodes]){
+    if(/^H[23]$/.test(node.nodeName))skip=optionalText(node.textContent);
+    if(skip||(node.nodeType===3&&optionalText(node.textContent))){node.remove();continue;}
+    if(node.nodeType===1){
+      if(node.querySelector("p,div,li,h2,h3"))trimOptional(node);
+      else if(optionalText(node.textContent))node.remove();
+    }
+  }
+}
+function captureKinds(){return ["Idea","Illustration","Quotation","Question","Application","Observation","Research","Preaching line","Statistic"];}
+function needsSource(entry){return ["Quotation","Statistic"].includes(entry.kind)&&(!entry.verified||!entry.source);}
+function matchingCaptures(items,query){
+  return items.filter(e=>!query||[e.body,e.kind,e.title,e.source].join(" ").toLowerCase().includes(query.toLowerCase())).sort((a,b)=>Number(b.pinned)-Number(a.pinned));
+}
+function saveFlowInput(el){
+  const s=getActive(),d=el.dataset;
+  if(!s)return;
+  if(d.private)s.reflections[d.private]=el.value;
+  if(d.study)s.studyNotes=el.value;
+  if(d.title)s.title=el.value;
+  if(d.option){
+    if(!Array.isArray(s.alternatives[d.option]))s.alternatives[d.option]=[];
+    s.alternatives[d.option][Number(d.index)]=el.value;
+  }
+  s.updatedAt=new Date().toISOString();saveState();
+}
+function appendWork(s,html){
+  s.notes.manuscript=sanitizeRichHtml((s.notes.manuscript||"")+html);
+  s.worksheet["draft.finished"]="";
+}
+function flowAction(action,btn,s){
+  const d=btn.dataset,i=Number(d.index);
+  if(action==="flow-mark"){state.preachingProfile.mark=i;saveState();return render();}
+  if(action==="flow-pin"||action==="flow-source"){
+    const e=state.journalEntries.find(e=>e.id===d.id);
+    if(!e)return;
+    if(action==="flow-pin")e.pinned=!e.pinned;
+    else{
+      const form=btn.closest("form"),source=form.elements.source.value.trim();
+      if(!source||!form.elements.verified.checked){
+        form.querySelector("[role=status]").textContent="Add a reliable source and confirm you checked it.";
+        return;
+      }
+      e.source=source;e.verified=true;
+      showBanner("Source confirmed. You can now use the note.");
+    }
+    saveState();return render();
+  }
+  if(!s)return;
+  let scroll=false;
+  switch(action){
+    case "flow-details":ui.showDetails=true;return render();
+    case "flow-stage":s.activePhase=STAGES[i].ids[0];s.guided=false;scroll=true;break;
+    case "flow-guide":s.guided=!s.guided;scroll=true;break;
+    case "flow-reviewed":s.reviewLegacy=false;break;
+    case "flow-draft":s.worksheet["draft.finished"]=s.worksheet["draft.finished"]?"":"yes";break;
+    case "flow-promote":{
+      const field=document.getElementById("private-"+d.private);
+      const selected=field?.value.slice(field.selectionStart,field.selectionEnd);
+      const copy=selected||s.reflections[d.private];
+      if(!copy?.trim())return showBanner("Write a reflection before copying it.");
+      if(!confirm(`Copy ${selected?"the selected words":"this entire private reflection"} into the sermon? It will be visible in Pulpit View, exports and shared sermon text.`))return;
+      appendWork(s,textToRichHtml(copy));state.view="editor";break;
+    }
+    case "flow-assemble":
+      if(s.notes.manuscript&&!confirm("Append this preview below the existing text?"))return;
+      appendWork(s,assembleManuscriptDraft(s));state.view="editor";break;
+    case "flow-select":{
+      const choice=s.alternatives[d.key]?.[i]?.trim();
+      if(!choice)return showBanner("Enter wording before choosing it.");
+      const old=d.key==="title"?s.title:s.worksheet["aim."+d.key];
+      if(old&&!confirm("Replace the current wording with this option?"))return;
+      if(d.key==="title")s.title=choice;else s.worksheet["aim."+d.key]=choice;
+      break;
+    }
+    case "flow-notes":ui.captureTab="notes";ui.notesQuery="";ui.notesSermonId=s.id;state.view="journal";break;
+    case "flow-weak-only":
+    case "flow-silent":
+    case "flow-recall":
+      ui.nextWeak=action==="flow-weak-only";
+      s.pulpitAid=action==="flow-silent"?"none":"cues";
+      if(ui.nextWeak&&!memoryCues(s).some(c=>c.weak&&!c.optional))s.hideOptional=false;
+      state.view="pulpit";requestPracticeWakeLock();break;
+    case "flow-weak":{
+      const cue=memoryCues(s).find(c=>c.id===d.id);
+      if(cue)cue.weak=!cue.weak;
+      if(ui.pulpit.weakOnly&&!cueList(s).length)ui.pulpit.weakOnly=false;
+      ui.pulpit.cue=Math.max(0,Math.min(ui.pulpit.cue||0,cueList(s).length-1));ui.pulpit.hint=false;break;
+    }
+    case "flow-remove":
+      if(!confirm("Remove this cue? The original note will stay in Notes."))return;
+      s.delivery.memoryCues=memoryCues(s).filter(c=>c.id!==d.id);break;
+    case "flow-optional":
+      s.hideOptional=!s.hideOptional;ui.pulpit.cue=0;ui.pulpit.hint=false;ui.pulpit.section=0;break;
+    case "flow-new-run":
+    case "flow-finish":{
+      const seconds=elapsed();
+      if(action==="flow-new-run"&&seconds&&!confirm("Start from zero? Finish the current run first to save it in your history."))return;
+      ui.practice.seconds=seconds;ui.practice.running=false;
+      if(action==="flow-finish"&&seconds>0)recordPracticeRun();
+      ui.practice.seconds=0;ui.pulpit.startedAt="";ui.pulpit.section=0;ui.pulpit.cue=0;ui.pulpit.hint=false;stashClock();
+      if(action==="flow-finish"){
+        state.view=s.imported?"editor":"workspace";
+        if(!s.imported){s.activePhase="delivery";s.guided=false;}
+        showBanner(seconds?`Run saved · ${fmtClock(seconds)}`:"No elapsed time to save.");
+      }
+      break;
+    }
+    default:return;
+  }
+  s.updatedAt=new Date().toISOString();saveState();render();
+  if(scroll)window.scrollTo(0,0);
+}
+
+
 function renderWorkspace(active) {
   const phase = getPhase(active);
+  if(!active.guided)return renderFlow(active);
   return `
     <div class="pf-fade">
+      ${flowSwitch(active)}
+      ${legacyWarning(active)}
       ${renderContextStrip(active, phase)}
       <div class="pf-ws-grid">
         ${renderRail(active, phase)}
@@ -4074,6 +4431,8 @@ function assembleManuscriptDraft(sermon) {
   const transition = worksheetValue(sermon, "introtitle", "transition").trim();
   const bigIdea = worksheetValue(sermon, "aim", "burden").trim();
   const purpose = worksheetValue(sermon, "aim", "purpose").trim();
+  const tension=worksheetValue(sermon,"aim","fallen");
+  if(tension)parts.push(`<p><b>Tension:</b> ${escapeHtml(tension)}</p>`);
   if (bigIdea) parts.push(`<p><b>Big idea:</b> ${escapeHtml(bigIdea)}</p>`);
   if (purpose) parts.push(`<p><b>Purpose:</b> ${escapeHtml(purpose)}</p>`);
   parts.push("<h2>Introduction</h2>");
@@ -4111,27 +4470,16 @@ function assembleManuscriptDraft(sermon) {
     parts.push("<h2>Invitation</h2>");
     parts.push(sanitizeRichHtml(invitation));
   }
-  parts.push("<h2>Conclusion</h2><p><br></p>");
+  const close=worksheetValue(sermon,"close","response");
+  if(close)parts.push("<h2>Response</h2>",textToRichHtml(close));
   return sanitizeRichHtml(parts.join(""));
-}
-
-function ensureManuscriptSeed(sermon) {
-  const manuscriptPhase = manuscriptPhaseDef();
-  if (phaseNoteText(sermon, manuscriptPhase).trim()) return;
-  const hasSource =
-    (sermon.outline || []).some((point) => point.title.trim()) ||
-    worksheetValue(sermon, "aim", "burden").trim() ||
-    worksheetValue(sermon, "introtitle", "intro").trim();
-  if (!hasSource) return;
-  sermon.notes = { ...sermon.notes, manuscript: assembleManuscriptDraft(sermon) };
-  sermon.updatedAt = new Date().toISOString();
-  saveState();
-  showBanner("Your work so far is assembled below - a head start, organized and ready to write into.");
 }
 
 // The readiness check the app itself walks you through - no AI required.
 // Each question is marked Ready when the preacher can answer it honestly.
 const READINESS_QUESTIONS = [
+  ["recall","Can you walk through the message and its transitions without reading it?"],
+  ["sources","Have you checked every quotation and statistic against a reliable source?"],
   ["bigidea", "Is there ONE clear big idea - and could a listener repeat it after hearing the sermon once?"],
   ["textdriven", "Does the structure flow from the text, or is it imposed on it?"],
   ["christ", "Is Christ the hero - gospel woven through, not moralism with a Jesus ending?"],
@@ -4235,7 +4583,7 @@ function renderPmEchoCard(active, phase) {
 }
 
 function renderCanvas(active, phase) {
-  if (phase.id === "manuscript") ensureManuscriptSeed(active);
+
   const curIdx = PHASES.findIndex((p) => p.id === phase.id);
   const complete = active.completed.includes(phase.id);
   const checkedCount = phaseCheckCount(active, phase);
@@ -4454,6 +4802,7 @@ function renderFormatToolbar(options = {}) {
 }
 
 function renderWriterCard(active, phase) {
+  if(["meditation","plan","heart"].includes(phase.id))return reflectionEditor(active,phase.id);
   // One document for the whole sermon. Every phase opens the same page, so
   // the work carries instead of restarting sixteen times.
   noteWorkBaseline(active, phase.id);
@@ -4746,7 +5095,7 @@ function renderDetailsModal(active) {
             </div>
             <div class="pf-field full">
               <label class="pf-label" for="detail-series">Series</label>
-              <input id="detail-series" class="pf-input" name="series" value="${attr(active.series)}" />
+              <input list="flow-series" id="detail-series" class="pf-input" name="series" value="${attr(active.series)}" />
             </div>
             <div class="pf-field">
               <label class="pf-label" for="detail-date">Date</label>
@@ -4754,15 +5103,13 @@ function renderDetailsModal(active) {
             </div>
             <div class="pf-field">
               <label class="pf-label" for="detail-length">Length (min)</label>
-              <input id="detail-length" class="pf-input" name="length" inputmode="numeric" value="${attr(active.length)}" />
+              <input type="number" min="1" max="600" required id="detail-length" class="pf-input" name="length" inputmode="numeric" value="${attr(active.length)}" />
             </div>
             <div class="pf-field full">
               <label class="pf-label" for="detail-format">Deliverable</label>
-              <select id="detail-format" class="pf-select" name="format">
-                <option ${active.format === "Full manuscript" ? "selected" : ""}>Full manuscript</option>
-                <option ${active.format === "Preaching notes" ? "selected" : ""}>Preaching notes</option>
-              </select>
+              <select id="detail-format" class="pf-select" name="format">${formatOptions(active.format)}</select>
             </div>
+          ${scheduleFields(active)}
             <div class="pf-field full">
               <label class="pf-label" for="detail-tags">Tags (comma-separated)</label>
               <input id="detail-tags" class="pf-input" name="tags" value="${attr((active.tags || []).join(", "))}" placeholder="atonement, repentance, psalms" />
@@ -5657,7 +6004,8 @@ function guessImportMeta(fileName) {
     base = base.replace(dateMatch[0], " ").replace(/\s+/g, " ").trim();
   }
   let passage = "";
-  const segments = base.split(/\s*[-|·]\s*/).map((segment) => segment.trim()).filter(Boolean);
+  base=base.replace(/(\d)\s*[–—-]\s*(?=\d)/g,"$1-");
+  const segments = base.split(/\s*(?:[|·]|(?<!\d)-|-(?!\d))\s*/).map((segment) => segment.trim()).filter(Boolean);
   for (const segment of segments) {
     const parsed = parseBibleRef(segment);
     if (parsed) {
@@ -7764,7 +8112,7 @@ function openSharePreview(sermon, kind) {
       @media (max-width: 640px) { .paper { padding: 28px 22px 36px; border-radius: 14px; } }
     </style>
     <body>
-      <div class="topbar"><img src="./assets/preach-flow-mark.svg?v=ofc-4" alt="" /><span>Preach<b>Flow</b></span></div>
+      <div class="topbar"><img src="./assets/preach-flow-mark.svg?v=open-word-1" alt="" /><span>Preach<b>Flow</b></span></div>
       <div class="wrap">
         <div class="paper">
           <p class="kind">${escapeHtml(payload.label)} · preview</p>
@@ -7799,7 +8147,7 @@ function renderSharingCenter(active) {
     <div class="pf-page pf-page-wide pf-fade">
       <div class="pf-page-head" style="display:block;margin-bottom:18px;">
         <span class="pf-eyebrow pf-eyebrow-brand" style="display:block;margin-bottom:8px;">Sharing and Delivery Center</span>
-        <h1 class="pf-h1">When you need to hand something to someone, it's here</h1>
+        <h1 class="pf-h1">Share this sermon</h1>${legacyWarning(active)}
         <p class="pf-page-sub">Two things live on this page, and neither is required. <strong>Resource delivery</strong> turns the work you've already done into hand-off documents (a group guide, a staff brief, a devotional) you can copy or export. <strong>Share links</strong> are secure, read-only web links for your team. Come here when you want one; skip it when you don't.</p>
       </div>
 
@@ -8583,6 +8931,7 @@ function collectActiveNoteGroups(active) {
       groups.push({ phase: phase.name, when: BLOCKS[phase.block].when, entries });
     }
   }
+  if(active.studyNotes.trim())groups.unshift({phase:"Study notes",when:"Study",entries:[{kind:"note",text:active.studyNotes}]});
   // Completed (or skipped) debriefs file with the sermon here.
   if (active.debriefStatus === "skipped") {
     groups.push({ phase: "Debrief", when: "after preaching", entries: [{ kind: "debrief", text: "No debrief was needed for this sermon." }] });
@@ -8644,6 +8993,7 @@ function searchAllNotes(query) {
     if ([sermon.passage, sermon.title, sermon.series, (sermon.tags || []).join(" ")].join(" ").toLowerCase().includes(q)) {
       results.push({ sermonId: sermon.id, phaseId: sermon.activePhase, label, where: "Sermon", snippet: escapeHtml([sermon.series, (sermon.tags || []).map((t) => `#${t}`).join(" ")].filter(Boolean).join(" · ")) });
     }
+    if(sermon.studyNotes.toLowerCase().includes(q))results.push({sermonId:sermon.id,phaseId:"plan",study:true,label,where:"Study notes",snippet:makeSnippet(sermon.studyNotes,query)});
     for (const phase of PHASES) {
       const text = phaseNoteText(sermon, phase);
       if (text.toLowerCase().includes(q)) {
@@ -8698,15 +9048,16 @@ function searchAllNotes(query) {
 
 function renderSearchResults(query) {
   const results = searchAllNotes(query);
+  const total=results.length+matchingCaptures(state.journalEntries,query).length;
   return `
     <div class="pf-notes-list">
-      <p class="pf-page-sub" style="margin:0 0 6px;">${results.length} match${results.length === 1 ? "" : "es"} for <strong>“${escapeHtml(query)}”</strong> across all sermons. <button class="pf-btn pf-btn-ghost" style="padding:4px 10px;" data-action="notes-clear-query">Clear</button></p>
+      <p class="pf-page-sub" style="margin:0 0 6px;">${total} match${total === 1 ? "" : "es"} for <strong>“${escapeHtml(query)}”</strong> across all sermons. <button class="pf-btn pf-btn-ghost" style="padding:4px 10px;" data-action="notes-clear-query">Clear</button></p>
       ${
         results.length
           ? results
               .map(
                 (result) => `
-                  <button class="pf-note-group pf-search-hit" data-action="open-note-focus" data-sermon="${attr(result.sermonId)}" data-phase="${attr(result.phaseId)}" ${result.ministry ? `data-ministry="${attr(result.ministry)}"` : ""}>
+                  <button class="pf-note-group pf-search-hit" data-action="open-note-focus" data-sermon="${attr(result.sermonId)}" data-phase="${attr(result.phaseId)}" ${result.study?"data-study":""} ${result.ministry ? `data-ministry="${attr(result.ministry)}"` : ""}>
                     <div class="pf-note-group-head" style="border-bottom:0;">
                       <span class="pf-note-phase">${escapeHtml(result.label)}</span>
                       <span class="pf-kind" style="margin-left:auto;">${escapeHtml(result.where)}</span>
@@ -8716,7 +9067,7 @@ function renderSearchResults(query) {
                 `,
               )
               .join("")
-          : `<div class="pf-empty">Nothing found for “${escapeHtml(query)}” yet.</div>`
+          : total?"":`<div class="pf-empty">Nothing found for “${escapeHtml(query)}” yet.</div>`
       }
     </div>
   `;
@@ -8739,14 +9090,15 @@ function openQuickCapture() {
   dialog.id = "pf-capture";
   dialog.className = "pf-capture";
   dialog.setAttribute("aria-labelledby", "pf-capture-title");
-  const kinds = ["Idea", "Illustration", "Quotation", "Question", "Application"];
+  const kinds = captureKinds();
   dialog.innerHTML = `<form>
     <header><h2 id="pf-capture-title">Quick Note</h2><button type="button" class="pf-btn pf-btn-ghost" data-capture-close>Close</button></header>
     <label for="pf-capture-body">Your note</label>
     <textarea id="pf-capture-body" name="body" rows="4" maxlength="12000" required autofocus placeholder="Type an idea or use your keyboard’s mic…">${escapeHtml(draft.body || "")}</textarea>
     <label for="pf-capture-kind">Type <small>(optional)</small></label>
     <select id="pf-capture-kind" name="kind">${kinds.map(kind => `<option ${kind === draft.kind ? "selected" : ""}>${kind}</option>`).join("")}</select>
-    <footer><small>Saved to your Notes Inbox.</small><button type="submit" class="pf-btn pf-btn-primary">Save note</button></footer>
+    ${getActive()?`<label class="flow-check"><input name="fileHere" type="checkbox"> File with ${escapeHtml(getActive().passage)}</label>`:""}
+    <footer><small>Unfiled notes go to Inbox.</small><button type="submit" class="pf-btn pf-btn-primary">Save note</button></footer>
   </form>`;
   const form = dialog.querySelector("form");
   const body = form.elements.body;
@@ -8767,7 +9119,8 @@ function openQuickCapture() {
   form.addEventListener("submit", event => {
     event.preventDefault();
     if (!body.value.trim() || key !== captureDraftKey() || ui.auth.loading) return;
-    const entry = normalizeJournalEntry({ body: body.value.trim(), kind: form.elements.kind.value, phaseId: "pf-inbox" });
+    const selected=form.elements.fileHere?.checked?getActive():null;
+    const entry=normalizeJournalEntry({body:body.value.trim(),kind:form.elements.kind.value,phaseId:selected?"general":"pf-inbox",sermonId:selected?.id||""});
     // Check local persistence before closing; keep the draft if storage is full.
     state.journalEntries.unshift(entry);
     try { saveState(); } catch {
@@ -8777,8 +9130,9 @@ function openQuickCapture() {
     }
     try { localStorage.removeItem(key); } catch {}
     dialog.close();
-    ui.captureTab = "inbox";
-    showBanner("Saved to Notes Inbox.");
+    ui.captureTab=selected?"notes":"inbox";ui.notesQuery="";
+    if(selected)ui.notesSermonId=selected.id;
+    showBanner(selected?"Saved to sermon notes.":"Saved to Notes Inbox.");
     render();
   });
   document.body.appendChild(dialog);
@@ -8793,8 +9147,7 @@ function renderCaptureBank(selected, query) {
   const filed = state.journalEntries.filter(entry => entry.sermonId && entry.sermonId === selected?.id);
   const reusable = state.journalEntries.filter(entry => entry.phaseId === "pf-library");
   const lists = { inbox, notes: filed, library: reusable };
-  const visible = (query ? state.journalEntries : lists[tab]).filter(entry =>
-    !query || [entry.title, entry.body, entry.kind].join(" ").toLowerCase().includes(query.toLowerCase()));
+  const visible=matchingCaptures(query?state.journalEntries:lists[tab],query);
   return `<section class="pf-capture-bank" aria-label="Captured notes">
     <div class="pf-capture-tabs" role="group" aria-label="Captured note views">
       ${[["inbox","Inbox"],["notes","Sermon Notes"],["library","Library"]].map(([key,label]) =>
@@ -8808,7 +9161,9 @@ function renderCapturedNote(entry) {
   const sermon = state.sermons.find(sermon => sermon.id === entry.sermonId);
   const loc = sermon ? journalSermonLabel(sermon) : entry.phaseId === "pf-library" ? "Library" : "Inbox";
   return `<article class="pf-captured-note">
-    <small>${escapeHtml(entry.kind)} · ${escapeHtml(loc)}</small>
+    <div class="flow-title"><small>${escapeHtml(entry.kind)} · ${escapeHtml(loc)}</small>
+    <button class="pf-btn" data-action="flow-pin" data-id="${attr(entry.id)}">${entry.pinned?"Unpin":"Pin"}</button></div>
+    ${entry.source?`<small>Source · ${escapeHtml(entry.source)}</small>`:""}
     <p>${escapeHtml(entry.body)}</p>
     <details>
       <summary>Use note</summary>
@@ -8817,7 +9172,13 @@ function renderCapturedNote(entry) {
         <label>Sermon<select class="pf-select" name="sermon">${state.sermons.map(item =>
           `<option value="${attr(item.id)}" ${item.id === (sermon?.id || state.activeId) ? "selected" : ""}>${escapeHtml(journalSermonLabel(item))}</option>`).join("")}</select></label>
         <label>Memory cue hint <small>(optional)</small><input class="pf-input" name="hint" maxlength="90" placeholder="e.g. The sidewalk story"></label>
-        <div class="pf-capture-buttons"><button class="pf-btn" type="submit" name="intent" value="file">File with sermon</button><button class="pf-btn" type="submit" name="intent" value="cue">Make a memory cue</button></div>
+        ${needsSource(entry)?`<label>Reliable source<input name="source" class="pf-input" placeholder="Book and page, or URL"></label>
+        <label><input type="checkbox" name="verified"> I checked this source and approve its use.</label>
+        <p role="status"></p><button class="pf-btn" type="button" data-action="flow-source" data-id="${attr(entry.id)}">Confirm source</button>`:
+        `<label><input type="checkbox" name="optional"> IF TIME</label>`}
+        <div class="pf-capture-buttons"><button class="pf-btn" type="submit" name="intent" value="file">File with sermon</button>
+        ${needsSource(entry)?"":`<button class="pf-btn" type="submit" name="intent" value="cue">Make a memory cue</button>
+          <button class="pf-btn" type="submit" name="intent" value="point">Use in point</button><button class="pf-btn" type="submit" name="intent" value="insert">Append to sermon</button>`}</div>
       </form>` : '<p class="pf-helper">Create a sermon to file this note or make a cue.</p>'}
       <button class="pf-btn pf-btn-ghost" data-action="capture-library" data-entry="${attr(entry.id)}">${entry.phaseId === "pf-library" ? "Move to Inbox" : "Save copy to Library"}</button>
     </details>
@@ -8829,11 +9190,28 @@ function useCapturedNote(form, intent) {
   const entry = state.journalEntries.find(item => item.id === data.entry);
   const sermon = state.sermons.find(item => item.id === data.sermon);
   if (!entry || !sermon || ui.auth.loading) return;
+  if(intent!=="file"&&needsSource(entry))return;
+  const body=(data.optional?"IF TIME: ":"")+entry.body+(entry.source?" ("+entry.source+")":"");
+  if(intent==="insert"){
+    if(!confirm(`Append this note to ${sermon.passage}?`))return;
+    appendWork(sermon,textToRichHtml(body));
+  }
+  if(intent==="point"){
+    if(!sermon.outline.length)return alert("Add a point in Shape first.");
+    const answer=prompt("Choose a point number\n"+sermon.outline.map((p,i)=>`${i+1}. ${p.title}`).join("\n"));
+    const point=sermon.outline[Number(answer)-1];if(!point)return;
+    point.parts.push({id:genId(),kind:entry.kind==="Illustration"?"illustration":entry.kind==="Application"?"application":"explanation",text:body});
+  }
+  sermon.updatedAt=new Date().toISOString();
+  if(intent!=="file"&&!entry.uses.includes(sermon.id))entry.uses.push(sermon.id);
+  if(entry.phaseId==="pf-library"&&!state.journalEntries.some(n=>n.sermonId===sermon.id&&n.body===entry.body)){
+    state.journalEntries.unshift(normalizeJournalEntry({...entry,id:genId(),sermonId:sermon.id,phaseId:"general"}));
+  }
   if (intent === "cue") {
     const cues = memoryCues(sermon);
     const hint = data.hint.trim() || entry.title || (entry.kind === "Idea" ? "Recall this idea" : entry.kind);
-    if (!cues.some(cue => cue.sourceId === entry.id && cue.text === entry.body && cue.hint === hint)) {
-      sermon.delivery = { ...sermon.delivery, memoryCues: [...cues, { id: genId(), sourceId: entry.id, hint, text: entry.body }] };
+    if (!cues.some(cue => cue.sourceId === entry.id && cue.text === body && cue.hint === hint)) {
+      sermon.delivery = { ...sermon.delivery, memoryCues: [...cues, { id: genId(), sourceId:entry.id,hint,text:body,optional:!!data.optional }] };
       sermon.updatedAt = new Date().toISOString();
     }
   }
@@ -9142,7 +9520,9 @@ function addSermon(form) {
     title: data.title.trim(),
     date: data.date,
     series: data.series.trim(),
-    length: data.length.trim() || "40",
+    length: data.length.trim() || "42",
+    maximum: Number(data.maximum)||45,
+    draftBy: data.draftBy||defaultDraft(data.date),
     format: data.format || "Full manuscript",
     activePhase: "plan",
   });
@@ -9157,11 +9537,14 @@ function addSermon(form) {
 function saveDetails(form) {
   const data = Object.fromEntries(new FormData(form));
   updateActive({
+    pulpitAid: data.format===getActive().format?getActive().pulpitAid:"",
     passage: data.passage.trim(),
     title: data.title.trim(),
     date: data.date,
     series: data.series.trim(),
-    length: data.length.trim() || "40",
+    length: data.length.trim() || "42",
+    maximum: Number(data.maximum)||45,
+    draftBy: data.draftBy||defaultDraft(data.date),
     format: data.format,
     preached: data.preached === "on",
     tags: String(data.tags || "")
@@ -9232,10 +9615,16 @@ function renderEncourageCard() {
 
 function showBanner(message) {
   ui.banner = message;
+  const header=app.querySelector(".pf-topbar");
+  if(header){
+    const banner=app.querySelector(".pf-banner")||document.createElement("div");
+    banner.className="pf-banner";banner.setAttribute("role","status");banner.textContent=message;
+    if(!banner.isConnected)header.after(banner);
+  }
   clearTimeout(bannerTimer);
   bannerTimer = setTimeout(() => {
     ui.banner = "";
-    render();
+    app.querySelector(".pf-banner")?.remove();
   }, 4200);
 }
 
@@ -10728,6 +11117,7 @@ document.addEventListener("click", (event) => {
   }
 
   const action = target.dataset.action;
+  if(action?.startsWith("flow-"))return flowAction(action,target,getActive());
   if (action === "capture-open") return openQuickCapture();
   if (action === "capture-tab") {
     if (["inbox","notes","library"].includes(target.dataset.kind)) ui.captureTab = target.dataset.kind;
@@ -10738,7 +11128,7 @@ document.addEventListener("click", (event) => {
     if (!entry || ui.auth.loading) return;
     if (entry.phaseId === "pf-library") entry.phaseId = "pf-inbox";
     else if (!state.journalEntries.some(item => item.phaseId === "pf-library" && item.body === entry.body && item.kind === entry.kind)) {
-      state.journalEntries.unshift(normalizeJournalEntry({ title: entry.title, body: entry.body, kind: entry.kind, phaseId: "pf-library" }));
+      state.journalEntries.unshift(normalizeJournalEntry({...entry,id:genId(),sermonId:"",phaseId:"pf-library"}));
     }
     saveState();
     showBanner(entry.phaseId === "pf-inbox" && ui.captureTab === "library" ? "Moved to Inbox." : "Note saved.");
@@ -10746,6 +11136,7 @@ document.addEventListener("click", (event) => {
   }
   if (action === "pulpit-aid") {
     ui.pulpit.aid = ["text", "cues", "none"].includes(target.dataset.aid) ? target.dataset.aid : "text";
+    ui.pulpit.weakOnly=false;updateActive({pulpitAid:ui.pulpit.aid});
     ui.pulpit.cue = 0;
     ui.pulpit.hint = false;
     return render();
@@ -10755,7 +11146,7 @@ document.addEventListener("click", (event) => {
     return render();
   }
   if (action === "pulpit-memory-step") {
-    ui.pulpit.cue = Math.max(0, Math.min(memoryCues(getActive()).length - 1, (ui.pulpit.cue || 0) + Number(target.dataset.delta)));
+    ui.pulpit.cue = Math.max(0, Math.min(cueList(getActive()).length - 1, (ui.pulpit.cue || 0) + Number(target.dataset.delta)));
     ui.pulpit.hint = false;
     return render();
   }
@@ -10785,7 +11176,7 @@ document.addEventListener("click", (event) => {
     render();
     // The book list feeds the form's passage picker.
     loadBibleBooks().then((books) => {
-      if (books.length && ui.showNew) render();
+      if (books.length && ui.showNew && !document.querySelector("#new-picker .pf-select")) refreshNewPicker();
     });
   }
   if (action === "cancel-new") {
@@ -10794,7 +11185,7 @@ document.addEventListener("click", (event) => {
     render();
   }
   if (action === "set-phase") {
-    updateActive({ activePhase: target.dataset.phase });
+    updateActive({ activePhase: target.dataset.phase, guided:true });
     render();
   }
   if (action === "journey-jump") {
@@ -11132,11 +11523,22 @@ document.addEventListener("click", (event) => {
   if (action === "reader-copy") {
     copyText(readerPlainText());
   }
-  if (action === "reader-insert") {
-    insertIntoEditor(scripturePlainHtml(ui.reader.reference, ui.reader.translation, readerVerseText()));
-    ui.reader.show = false;
-    showBanner("Passage placed in your work.");
-    render();
+  if(action==="reader-study"||action==="reader-insert"){
+    const s=getActive();
+    if(!s||!ui.reader.verses.length)return;
+    if(action==="reader-study"){
+      s.studyNotes=[s.studyNotes,readerPlainText()].filter(Boolean).join("\n\n");
+      showBanner("Passage added to study notes.");
+    }else{
+      const html=scripturePlainHtml(ui.reader.reference,ui.reader.translation,readerVerseText());
+      if(document.querySelector('[data-action="phase-editor"]'))insertIntoEditor(html);
+      else{
+        if(!confirm("Append this passage to the sermon document?"))return;
+        appendWork(s,html);
+      }
+      showBanner("Passage placed in your sermon.");
+    }
+    s.updatedAt=new Date().toISOString();ui.reader.show=false;saveState();render();
   }
   if (action === "reader-to-map") {
     loadPassageIntoMap(ui.reader.verses, ui.reader.reference, ui.reader.translation, ui.reader.attribution);
@@ -11355,15 +11757,9 @@ document.addEventListener("click", (event) => {
   if (action === "practice-toggle") {
     togglePracticeTimer();
   }
-  if (action === "pulpit-exit") {
-    if (ui.practice.running) { ui.practice.running = false; recordPracticeRun(); }
-    ui.pulpit.aid = "";
-    ui.pulpit.cue = 0;
-    ui.pulpit.hint = false;
-    releasePracticeWakeLock();
-    state.view = "workspace";
-    saveState();
-    render();
+  if (action==="pulpit-exit"){
+    stashClock();state.view=getActive()?.imported?"editor":"workspace";
+    saveState();render();return;
   }
   if (action === "pulpit-next") {
     pulpitStep(1);
@@ -11471,12 +11867,6 @@ document.addEventListener("click", (event) => {
     if (!ui.refine?.text) return;
     insertIntoEditor(`<div class="pf-b pf-b-note"><p>${escapeHtml(ui.refine.text)}</p></div><p><br></p>`);
     ui.refine = null;
-    render();
-  }
-  if (action === "practice-reset") {
-    if (ui.practice.running) recordPracticeRun();
-    ui.practice = { running: false, seconds: 0 };
-    releasePracticeWakeLock();
     render();
   }
   if (action === "practice-font") {
@@ -11668,7 +12058,7 @@ document.addEventListener("click", (event) => {
     render();
   }
   if (action === "open-debrief") {
-    if (target.dataset.sermon) ui.debriefSermonId = target.dataset.sermon;
+    ui.debriefSermonId = target.dataset.sermon || state.activeId;
     state.view = "debrief";
     saveState();
     render();
@@ -11883,6 +12273,10 @@ document.addEventListener("click", (event) => {
   }
   if (action === "open-note-focus") {
     const sermonId = target.dataset.sermon;
+    if(target.hasAttribute("data-study")){
+      const sermon=state.sermons.find(s=>s.id===sermonId);
+      if(sermon)sermon.guided=false;
+    }
     const phaseId = target.dataset.phase;
     state.sermons = state.sermons.map((sermon) =>
       sermon.id === sermonId ? { ...sermon, activePhase: phaseId, updatedAt: new Date().toISOString() } : sermon,
@@ -11906,6 +12300,7 @@ document.addEventListener("submit", (event) => {
   const form = event.target.closest("form[data-form]");
   if (!form) return;
   event.preventDefault();
+  if(form.dataset.form==="flow-cue")return addFlowCue(form);
   if (form.dataset.form === "new-sermon") addSermon(form);
   if (form.dataset.form === "sermon-details") saveDetails(form);
   if (form.dataset.form === "import-sermon") importSermon(form);
@@ -11916,6 +12311,18 @@ document.addEventListener("submit", (event) => {
 document.addEventListener("input", (event) => {
   const target = event.target;
   const action = target.dataset.action;
+  if(action==="flow-input")return saveFlowInput(target);
+  if(target.name==="date"&&target.form?.elements.draftBy){
+    const field=target.form.elements.draftBy;
+    field.max=target.value;
+    if(!field.dataset.manual||field.value>target.value)field.value=defaultDraft(target.value);
+  }
+  if(target.name==="draftBy")target.dataset.manual="yes";
+  if(target.name==="length"&&target.form?.elements.maximum){
+    const cap=target.form.elements.maximum;
+    cap.min=String(Number(target.value)||1);
+    if(Number(cap.value)<Number(target.value))cap.value=target.value;
+  }
   if (action === "coach-input") {
     ui.composer = target.value;
     const sendButton = document.querySelector("[data-action='send']");
@@ -11950,6 +12357,7 @@ document.addEventListener("input", (event) => {
     render();
   }
   if (action === "phase-editor" || action === "notes-editor") {
+    if(getActive()&&target.dataset.phase==="manuscript")getActive().worksheet["draft.finished"]="";
     persistPhaseEditor(target);
     updateEditorStats();
     if (target.dataset.phase === "manuscript") {
@@ -12458,13 +12866,13 @@ function releasePracticeWakeLock() {
 }
 
 function togglePracticeTimer() {
+  ui.practice.seconds=elapsed();
   ui.practice.running = !ui.practice.running;
   if (ui.practice.running) {
     ui.pulpit.startedAt = new Date(Date.now() - ui.practice.seconds * 1000).toISOString();
     requestPracticeWakeLock();
   } else {
-    releasePracticeWakeLock();
-    recordPracticeRun();
+    stashClock();
   }
   render();
 }
@@ -12476,7 +12884,7 @@ function pulpitStep(delta) {
   if (!active) return;
   if (ui.pulpit.aid === "none") return;
   if (ui.pulpit.aid === "cues") {
-    ui.pulpit.cue = Math.max(0, Math.min(memoryCues(active).length - 1, (ui.pulpit.cue || 0) + delta));
+    ui.pulpit.cue = Math.max(0, Math.min(cueList(active).length - 1, (ui.pulpit.cue || 0) + delta));
     ui.pulpit.hint = false;
     render();
     return;
@@ -12515,7 +12923,7 @@ function pulpitFullscreen() {
 
 function recordPracticeRun() {
   const active = getActive();
-  if (!active || ui.practice.seconds < 60) return;
+  if (!active || ui.practice.seconds < 1) return;
   const practice = active.practice || {};
   active.practice = {
     ...practice,
@@ -12532,12 +12940,16 @@ setInterval(() => {
   const clock = document.querySelector("[data-pulpit-clock]");
   if (clock) clock.textContent = fmtWallClock(new Date());
   if (!ui.practice.running) return;
-  ui.practice.seconds += 1;
+  ui.practice.seconds=elapsed();
+  const current=getActive();if(!current)return;
+  const advice=document.querySelector("[data-flow-pace]");
+  if(advice)advice.textContent=timeAdvice(current,ui.practice.seconds);
   const display = document.querySelector("[data-practice-timer]");
   if (!display) return;
   display.textContent = fmtClock(ui.practice.seconds);
   const target = Number(getActive()?.length) || 0;
-  display.classList.toggle("over", Boolean(target && ui.practice.seconds > target * 60));
+  display.classList.toggle("over", Boolean(target && ui.practice.seconds >= target * 60));
+  display.classList.toggle("limit",ui.practice.seconds>=current.maximum*60);
   // Practice pace coach: compare elapsed time with where the target pace
   // says you should be, given how far into the manuscript you are.
   const pace = document.querySelector("[data-practice-pace]");
@@ -12671,6 +13083,12 @@ render();
 checkServerStatus();
 loadGoogleConfig();
 // The 66 books (with chapter counts) power every passage picker.
-loadBibleBooks().then((books) => {
-  if (books.length) render();
+loadBibleBooks();
+
+if ("serviceWorker" in navigator && window.isSecureContext) {
+  navigator.serviceWorker.register("./sw.js",{updateViaCache:"none"}).catch(()=>{});
+}
+for(const evt of ["online","offline"])window.addEventListener(evt,()=>{
+  const status=document.querySelector("[data-offline]");
+  if(status)status.hidden=navigator.onLine;
 });
