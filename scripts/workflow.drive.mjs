@@ -24,6 +24,8 @@ const start=(ref,date,style)=>{
 try {
   const script=readFileSync("src/app.js","utf8");
   w.eval(script+'\nwindow.qa={getActive,librarySearchText,guessImportMeta,buildSharePayload,SHARE_KINDS,normalizeSermon,elapsed,timeAdvice,ui,render,phaseNoteText,manuscriptPhaseDef};');
+  // Let the initial status and Bible picker requests settle before simulating input.
+  await new Promise(resolve=>setImmediate(resolve));
   const qa=w.qa;
   start("1 John 1:5-10","2030-06-09","No notes");
   const active=qa.getActive;
@@ -60,4 +62,4 @@ try {
   for(const i of [1,2,3,0]){act('flow-mark','[data-index="'+i+'"]');assert.equal(w.__pf.state.preachingProfile.mark,i);}
   assert.deepEqual(errors,[]);
   console.log("PASS sermon workflow, private writing, all share payloads, notes, timers, imports, search, logos and rehearsal.");
-}finally{w.close();}
+}finally{await new Promise(resolve=>setImmediate(resolve));w.close();}
