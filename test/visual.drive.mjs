@@ -110,18 +110,8 @@ await page.goto(`${BASE}/app`, { waitUntil: "domcontentloaded" });
 await page.waitForTimeout(800);
 
 // ---------- 1. the language itself ----------
-const flat = await page.evaluate(() => {
-  const rounded = [];
-  const shadowed = [];
-  for (const el of document.querySelectorAll("*")) {
-    const cs = getComputedStyle(el);
-    if (cs.borderRadius && !/^0px( 0px)*$/.test(cs.borderRadius)) rounded.push(el.className || el.tagName);
-    if (cs.boxShadow !== "none" && !cs.boxShadow.includes("inset")) shadowed.push(el.className || el.tagName);
-  }
-  return { rounded: rounded.slice(0, 5), shadowed: shadowed.slice(0, 5) };
-});
-check("no rounded corners anywhere", flat.rounded.length === 0, flat.rounded.join(", "));
-check("no drop shadows anywhere", flat.shadowed.length === 0, flat.shadowed.join(", "));
+check("Home has one primary action and no duplicate grid", await page.locator(".desk .pf-btn-primary").count() === 1 && await page.locator(".pf-tool-cards").count() === 0);
+check("No slide on refresh", await page.evaluate(() => !document.getAnimations().some(a => a.animationName === "pfFade")));
 
 const fonts = await page.evaluate(() => {
   const family = (sel) => {
@@ -130,11 +120,11 @@ const fonts = await page.evaluate(() => {
   };
   return {
     nav: family(".pf-nav-btn"),
-    h1: family(".pf-h1"),
+    h1: family(".desk h1"),
     body: getComputedStyle(document.body).fontFamily,
   };
 });
-check("nav and controls are monospace", /Plex Mono|monospace/i.test(fonts.nav), fonts.nav);
+check("navigation uses a reading face", /system-ui/i.test(fonts.nav), fonts.nav);
 check("headings use the display face", /Montserrat/i.test(fonts.h1), fonts.h1);
 check("body copy stays in the reading face", /Mulish/i.test(fonts.body), fonts.body);
 
@@ -143,7 +133,7 @@ const headerCells = await page.evaluate(() => {
   const cs = getComputedStyle(bar);
   return { height: Math.round(bar.getBoundingClientRect().height), border: cs.borderBottomWidth, sticky: cs.position };
 });
-check("header is a 58px sticky bar with a strong rule", headerCells.height === 58 && headerCells.sticky === "sticky" && headerCells.border === "2px", JSON.stringify(headerCells));
+check("header is a 58px sticky bar with a thin rule", headerCells.height === 58 && headerCells.sticky === "sticky" && headerCells.border === "1px", JSON.stringify(headerCells));
 
 // ---------- 2. the app still works ----------
 await page.click('[data-action="new-sermon"]');
@@ -156,7 +146,9 @@ await page.waitForTimeout(700);
 check("a new sermon opens four preparation stages", (await page.locator(".flow-stages button").count()) === 4);
 await page.click('[data-action="flow-guide"]');
 check("the optional detailed guide opens", (await page.locator(".pf-ws-grid").count()) === 1);
-check("metadata strip shows the sermon's facts", (await page.locator(".pf-meta .pf-meta-cell").count()) >= 4);
+check("compact strip identifies the sermon", /Ephesians 3:1-13/.test(await page.locator(".sermon-switch").innerText()));
+check("sermon actions are grouped", await page.locator(".sermon-links > button").count() === 3);
+
 check("movement tabs replace the old journey dots", (await page.locator(".pf-move-tab").count()) === 4);
 check("the active movement is an inverted block", await page.evaluate(() => {
   const tab = document.querySelector(".pf-move-tab.active");
