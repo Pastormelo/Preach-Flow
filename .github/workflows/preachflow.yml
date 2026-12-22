@@ -30,4 +30,5 @@ jobs:
           trap 'kill "$server"' EXIT
           curl -fsS --retry 5 --retry-connrefused http://127.0.0.1:4173/app > /dev/null
           node scripts/phone.drive.mjs
+          node scripts/focus.drive.mjs
           npm test
