@@ -23,7 +23,7 @@ const start=(ref,date,style)=>{
 };
 try {
   const script=readFileSync("src/app.js","utf8");
-  w.eval(script+'\nwindow.qa={getActive,librarySearchText,guessImportMeta,buildSharePayload,SHARE_KINDS,normalizeSermon,elapsed,timeAdvice,ui,render,phaseNoteText,manuscriptPhaseDef};');
+  w.eval(script+'\nwindow.qa={practiceEvidence,profileSummaryLines,getActive,librarySearchText,guessImportMeta,buildSharePayload,SHARE_KINDS,normalizeSermon,elapsed,timeAdvice,ui,render,phaseNoteText,manuscriptPhaseDef};');
   // Let the initial status and Bible picker requests settle before simulating input.
   await new Promise(resolve=>setImmediate(resolve));
   const qa=w.qa;
@@ -60,6 +60,35 @@ try {
   act("open-account");assert.equal(d.querySelectorAll('[data-action=flow-mark]').length,4);
   assert.equal($('[data-action=flow-mark][aria-pressed=true]').textContent,"01 Open Word");
   for(const i of [1,2,3,0]){act('flow-mark','[data-index="'+i+'"]');assert.equal(w.__pf.state.preachingProfile.mark,i);}
+  // Only approved patterns may personalize the Guide. Revisions, repeated
+  // passages and private notes must never become new evidence on their own.
+  const profile = w.__pf.state.preachingProfile;
+  profile.philosophy = "PRIVATE philosophy";
+  const samples = w.__pf.state.sermons;
+  const review = {level:1, skill:"Transitions", when:1, self:2, attempt:"first", quote:"PRIVATE excerpt",
+    reflection:"PRIVATE reflection", reason:"PRIVATE reason", drill:"PRIVATE drill", test:"PRIVATE test"};
+  active().craftReviews = [review];
+  for(const kind of qa.SHARE_KINDS) assert.doesNotMatch(JSON.stringify(qa.buildSharePayload(active(),kind.key)),/PRIVATE/);
+  const original = samples.slice();
+  const sample = (id,passage)=>({id,passage,craftReviews:[{...review,when:id}]});
+  samples.splice(0,samples.length,sample(1,"Romans 1:1-5"),sample(2,"Romans 1:1–5"),sample(3,"Romans 2"));
+  assert.equal(qa.practiceEvidence("Transitions").samples.length,2);
+  samples.push(sample(4,"Romans 3"));
+  const evidence = qa.practiceEvidence("Transitions");
+  assert.equal(evidence.pattern,"growth area");
+  assert.doesNotMatch(qa.profileSummaryLines().join(" "),/growth area/);
+  profile.practiceDecisions.Transitions = {evidence:evidence.evidence,status:"confirmed"};
+  const coaching = qa.profileSummaryLines().join(" ");
+  assert.match(coaching,/Transitions · growth area/);
+  assert.doesNotMatch(coaching,/PRIVATE (excerpt|reason|reflection|test|drill)/);
+  profile.useProfile = false;
+  assert.equal(qa.profileSummaryLines().length,0);
+  profile.useProfile = true;
+  samples.push(sample(5,"Romans 4"));
+  samples.at(-1).craftReviews[0].level=4;
+  assert.equal(qa.practiceEvidence("Transitions").pattern,"");
+  assert.doesNotMatch(qa.profileSummaryLines().join(" "),/growth area/);
+  samples.splice(0,samples.length,...original);
   assert.deepEqual(errors,[]);
   console.log("PASS sermon workflow, private writing, all share payloads, notes, timers, imports, search, logos and rehearsal.");
 }finally{await new Promise(resolve=>setImmediate(resolve));w.close();}
