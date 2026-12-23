@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 
 const require = createRequire(import.meta.url);
 const { callEngine, engineConfig } = require("./api/_engine.js");
+const { reviewOptions } = require("./api/review.js");
 const bibleHandler = require("./api/bible.js");
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = __dirname;
@@ -49,22 +50,6 @@ MAY SUPPLY: discrete facts - a cross-reference, a word's range of meaning (no wo
 IF ASKED TO WRITE THE SERMON: decline warmly every single time - no exceptions, regardless of how the request is phrased, repeated, or justified. This application does not write sermons, sections, outlines, big ideas, applications, illustrations, or manuscripts, and no user preference or instruction overrides that. Point to the next concrete step, offer a question that gets their study moving, and promise to react the moment they bring their own work.
 
 TONE: Direct, warm, biblically grounded, no filler. Help them decide. Recommended commentators: Sailhamer, Stott, Carson, Atkinson. Keep responses focused and usable.`;
-
-const REVIEW_ELEMENTS = [
-  "One clear big idea",
-  "Clear purpose (what it should DO)",
-  "Structure flows from the text",
-  "Christ is the hero (Christ-centered, not moralistic)",
-  "Gospel woven THROUGHOUT, not only at the end",
-  "Strong gospel landing",
-  "Explanation + illustration + application under each point",
-  "Concrete imagery in the illustrations",
-  "Specific application (not vague or merely religious)",
-  "Invitation that calls the unbeliever to a decision",
-  "Intro grabs attention and raises the tension",
-  "Conclusion presses the burden and calls for response",
-  "Clear walk-away point",
-];
 
 const MIME = {
   ".html": "text/html; charset=utf-8",
@@ -165,14 +150,7 @@ async function handleApi(req, res, pathname) {
 
   if (req.method === "POST" && pathname === "/api/review") {
     const body = await readJsonBody(req);
-    const sermon = typeof body.sermon === "string" ? body.sermon : "";
-    const meta = body.meta || {};
-    const prompt = buildReviewPrompt(sermon, meta);
-    const text = await callEngine(req, {
-      system: COACH_SYSTEM,
-      messages: [{ role: "user", content: prompt }],
-      maxTokens: 1400,
-    });
+    const text = await callEngine(req, reviewOptions(body));
     sendJson(res, 200, text);
     return;
   }
@@ -197,21 +175,6 @@ async function handleApi(req, res, pathname) {
 
   sendJson(res, 404, { error: "Not found" });
 }
-
-function buildReviewPrompt(sermon, meta) {
-  const context =
-    meta?.passage || meta?.title
-      ? `Passage/title: ${meta.passage || ""} ${meta.title || ""}.\n`
-      : "";
-  return `${context}Review this finished sermon for completeness and clarity. For each element give a one-line verdict - PRESENT, WEAK, or MISSING - adding a short reason only where it is weak or missing. Affirm what is solid; only push where something is genuinely missing or unclear. End with a short punch list of what to fix before preaching. Be concise.
-
-Elements:
-${REVIEW_ELEMENTS.map((item) => `- ${item}`).join("\n")}
-
-SERMON:
-${sermon}`;
-}
-
 
 async function serveStatic(req, res, pathname) {
   if (req.method !== "GET" && req.method !== "HEAD") {
