@@ -83,6 +83,99 @@ try {
       assert.ok(excess<=1,v+" "+width+" overflow "+excess);
     }
   }
+  // Import must preserve existing preferences, stay local until applied and reject non-profile fields.
+  const guide = async () => {
+    await act("open-account").click();
+    await p.locator('[data-action=profile-tab][data-tab=guide]').click();
+  };
+  const preset = async preferences => {
+    await act("guide-file").setInputFiles({ name:"practice.json",mimeType:"application/json",
+      buffer:Buffer.from(JSON.stringify({format:"preach-flow-profile-v1",preferences})) });
+  };
+  const getProfile = () => p.evaluate(()=>window.__pf.state.preachingProfile);
+  const field = k => p.locator('[data-action="profile-field"][data-key="'+k+'"]');
+  const memory = p.locator(".guide-memory");
+  await guide();
+  await p.locator('[data-preset] summary').click();
+  await preset({sermons:[]});
+  await p.getByText(/No settings changed/).waitFor();
+  await preset({practiceSkill:"Transitions",influences:"Changed mentor",philosophy:"Test <strong>example</strong>",growthFocus:"Why does this follow?"});
+  await act("guide-apply").waitFor();
+  assert.equal((await getProfile()).practiceSkill,"");
+  assert.equal(await p.locator(".guide-choice strong").count(),0);
+  assert.equal(await p.locator('[value="influences"]').isChecked(),false);
+  await act("guide-apply").click();
+  assert.equal((await getProfile()).influences,"Example mentor, transitions");
+  assert.equal((await getProfile()).useProfile,false);
+  await p.locator('[data-key="useProfile"]').check();
+  await p.reload();
+  await guide();
+  assert.equal(await field("practiceSkill").inputValue(),"Transitions");
+  const attempt = p.locator("[data-attempt]");
+  excerpt = quote;
+  const review = async (passage,sourceType) => {
+    await create(passage);
+    await view("editor");
+    await editor.fill("The comparison for "+passage+". "+quote);
+    await p.locator(".craft>summary").click();
+    assert.equal(await act("craft-skill").inputValue(),"Transitions");
+    await attempt.selectOption(sourceType);
+    await p.selectOption("[data-self]","1");
+    await act("craft-review").click();
+    await p.locator("[data-craft-current] .craft-review").waitFor();
+    assert.ok(requests.at(-1).includes("Test <strong>example"));
+    assert.ok(!requests.at(-1).includes("PRIVATE reflection"));
+  };
+  await review("Acts 1:1-2","first");
+  assert.equal(await attempt.inputValue(),"revised");
+  await review("Acts 2:1-2","first");
+  await review("Acts 3:1-2","revised");
+  await guide();
+  await memory.locator(":scope > summary").click();
+  assert.match(await memory.innerText(),/2 of 3 passages/);
+  assert.equal(await act("growth-choice").count(),0);
+  await review("Acts 4:1-2","first");
+  await guide();
+  await memory.locator(":scope > summary").click();
+  assert.match(await memory.innerText(),/Possible strength/);
+  const choice = c => p.locator('[data-choice="'+c+'"]');
+  await choice("dismissed").click();
+  assert.match(await memory.innerText(),/Dismissed strength/);
+  await choice("forget").click();
+  await choice("confirmed").click();
+  assert.match(await memory.innerText(),/Confirmed strength/);
+  const latestRow = memory.locator("[data-review-time]").first();
+  await latestRow.locator("summary").click();
+  await act("growth-note").fill("PRIVATE reflection");
+  await p.reload();
+  await guide();
+  await memory.locator(":scope > summary").click();
+  assert.match(await memory.innerText(),/Confirmed strength/);
+  await latestRow.locator("summary").click();
+  assert.equal(await act("growth-note").inputValue(),"PRIVATE reflection");
+  await view("home"); await p.locator(".desk-buttons .pf-btn-primary").click();
+  await view("editor");
+  await p.locator(".craft>summary").click();
+  await p.selectOption("[data-self]","1");
+  await act("craft-review").click();
+  await p.getByText(/Saved with this draft/).waitFor();
+  assert.ok(!requests.at(-1).includes("PRIVATE reflection") && !requests.at(-1).includes("strength"));
+  await guide();
+  await memory.locator(":scope > summary").click();
+  await memory.locator("[data-review-time]").nth(1).locator("summary").click();
+  await memory.locator("[data-review-time]").nth(1).locator("[data-action=growth-dispute]").click();
+  assert.match(await memory.innerText(),/2 of 3 passages/);
+  assert.deepEqual((await getProfile()).practiceDecisions,{});
+  await latestRow.locator("summary").click();
+  p.once("dialog",d=>d.accept());
+  await latestRow.locator("[data-action=growth-remove]").click();
+  assert.equal(await memory.locator("[data-review-time]").count(),4);
+  await act("growth-filter").selectOption("Conclusion");
+  assert.match(await memory.innerText(),/0 of 3 passages/);
+  for (const width of [320,390,768,1280]) {
+    await p.setViewportSize({width,height:844});
+    assert.ok(await p.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1),"profile overflow "+width);
+  }
   assert.deepEqual(errors,[]);
   console.log("PASS search focus, responsive layout, self-rating, exact quotes, history, privacy and manuscript integrity");
 } finally { await browser.close(); }
