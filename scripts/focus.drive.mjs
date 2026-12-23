@@ -176,6 +176,119 @@ try {
     await p.setViewportSize({width,height:844});
     assert.ok(await p.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1),"profile overflow "+width);
   }
+  // The optional Guide uses stage-scoped evidence. No requests on navigation
+  // or blank work, and no invented quotes or stale responses on screen.
+  const turns = [];
+  let mode = "ok", release;
+  await p.route("**/api/coach", async route=>{
+    const {context,messages} = route.request().postDataJSON();
+    const input = JSON.parse(messages[0].content);
+    turns.push({context,input});
+    assert.equal(messages.length,1);
+    const result = {
+      quote:mode==="invented"?"Invented excerpt":Object.values(input.work)[0].slice(0,26),
+      verse:input.passageText ? (mode==="verse"?"Invented verse":"sample Scripture wording") : "",
+      observation:"An observation <strong>as text</strong>", question:"What carries the argument?",
+      exercise:"Try explaining it aloud.",
+    };
+    if(mode==="slow") await new Promise(r=>release=r);
+    await route.fulfill({json:{text:JSON.stringify(result)}});
+  });
+  const switchStage = i=>p.locator(".flow-stages button").nth(i).click();
+  const stagePanel=p.locator(".stage-guide");
+  const openStage=async()=>{if(await stagePanel.getAttribute("open")===null)await stagePanel.locator(":scope > summary").click();};
+  const ask=()=>act("stage-ask").click();
+  const response=p.locator("[data-stage-result]");
+  const stepStatus=p.locator("[data-stage-status]");
+  const setWork=async()=>p.evaluate(()=>{
+    const {state,render}=window.__pf;
+    const s=state.sermons.find(x=>x.id===state.activeId);
+    s.reflections.meditation="PRIVATE meditation";
+    s.reflections.heart="PRIVATE heart";
+    s.studyNotes="One repeated word in this passage.";
+    s.passageMap.verses=[{ref:"1",html:"sample Scripture wording"}];
+    s.worksheet["aim.burden"]="The central claim in my words";
+    s.worksheet["gospel.grace"]="Grace makes this response possible";
+    s.worksheet["application.Believer"]="Concrete response for Monday";
+    s.outline=[{title:"First movement",sub:"",parts:[]}];
+    s.notes.manuscript="<p>The opening of the manuscript.</p><div class='pf-b-note'><p>PRIVATE personal note</p></div><p>Last sentence.</p>";
+    s.practice.lastSeconds=3600;
+    s.delivery.memoryCues=[{hint:"Opening",text:"An actual cue."}];
+    state.preachingProfile.useProfile=true;
+    state.preachingProfile.practiceSkill="Transitions";
+    render();
+  });
+  await create("Luke 10:25-37");
+  await openStage();
+  await ask();
+  assert.match(await stepStatus.innerText(),/Try the question/);
+  assert.equal(turns.length,0);
+  await setWork();
+  await openStage();
+  const preview=p.locator("[data-stage-preview]");
+  await p.locator(".stage-preview>summary").click();
+  await preview.getByText(/sample Scripture wording/).waitFor();
+  assert.doesNotMatch(await preview.innerText(),/PRIVATE|manuscript/);
+  mode="verse";await ask();
+  await stepStatus.getByText(/couldn’t verify/).waitFor();
+  assert.equal(await response.innerText(),"");
+  mode="invented";await ask();
+  await stepStatus.getByText(/couldn’t verify/).waitFor();
+  assert.equal(await response.innerText(),"");
+  mode="ok";
+  for (const [stage,keys] of [["reading","sources"],["idea","structure","gospel","response"],
+    ["clarity","transitions","illustration","application","conclusion"],["recall","timing","readiness"]].entries()) {
+    if(stage>0) {await switchStage(stage);await openStage();}
+    if(stage===2) assert.equal(await act("stage-focus").inputValue(),"transitions");
+    if(stage===3) assert.equal(await act("stage-focus").inputValue(),"timing");
+    for(const key of keys){
+      await act("stage-focus").selectOption(key);
+      await ask();
+      await response.getByText("Try aloud",{exact:false}).waitFor();
+      assert.equal(await response.locator("p strong").count(),0);
+      const {input,context}=turns.at(-1);
+      assert.ok(Object.keys(input.work).length>0);
+      assert.doesNotMatch(JSON.stringify(input),/PRIVATE|DO NOT SEND/);
+      assert.doesNotMatch(context,/One repeated word|Test <strong>|The central claim/);
+      if(stage===0)assert.deepEqual(Object.keys(input.work),["study"]);
+      if(stage===1)assert.equal(input.work.manuscript,undefined);
+      if(stage===2)assert.ok(input.work.manuscript.includes("Last sentence."));
+      if(key==="recall")assert.equal(input.work.manuscript,undefined);
+      if(key==="timing")assert.equal(input.timing.rehearsalSeconds,3600);
+    }
+    await p.setViewportSize({width:320,height:780});
+    assert.ok(await p.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1),"Guide overflow");
+    await p.setViewportSize({width:390,height:844});
+  }
+  assert.equal(new Set(turns.map(t=>t.context)).size,14);
+  await switchStage(2);
+  await openStage();
+  await p.evaluate(()=>window.__pf.state.preachingProfile.useProfile=false);
+  await act("stage-custom").check();
+  await act("stage-excerpt").fill("A completely separate excerpt.");
+  await ask();
+  await response.getByText("Try aloud",{exact:false}).waitFor();
+  assert.deepEqual(turns.at(-1).input.work,{excerpt:"A completely separate excerpt."});
+  assert.equal(turns.at(-1).input.preferences,undefined);
+  await act("stage-retry").click();
+  assert.equal(await act("stage-excerpt").inputValue(),"A completely separate excerpt.");
+  await p.evaluate(()=>window.__pf.render());
+  assert.equal(await act("stage-custom").isChecked(),true);
+  assert.equal(await act("stage-excerpt").inputValue(),"A completely separate excerpt.");
+  mode="slow";
+  const pending=p.waitForRequest("**/api/coach");
+  await ask();await pending;
+  await act("stage-excerpt").fill("Revised after the request.");
+  release();
+  await stepStatus.getByText(/work or focus changed/).waitFor();
+  assert.equal(await response.innerText(),"");
+  assert.match(await editor.innerText(),/Last sentence/);
+  const moving=p.waitForRequest("**/api/coach");
+  await ask();await moving;
+  await switchStage(1);release();
+  await openStage();
+  assert.equal(await response.innerText(),"");
+  console.log("PASS all 14 stage tasks, privacy, request scope, evidence and stale work");
   assert.deepEqual(errors,[]);
   console.log("PASS search focus, responsive layout, self-rating, exact quotes, history, privacy and manuscript integrity");
 } finally { await browser.close(); }
