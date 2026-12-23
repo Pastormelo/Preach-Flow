@@ -8100,3 +8100,29 @@ body {
  .pf-root .pf-tool-menu {z-index:55}
  .pf-root .pf-tool-menu button {min-height:44px}
 }
+
+/* Personal practice lives inside Sermon Guide, away from the writing surface. */
+.guide-grid {display:grid;gap:16px;margin:12px 0}
+.guide-grid label,.guide-memory label {display:grid;gap:6px;font-weight:600;line-height:1.5;min-width:0}
+.guide-grid textarea,.guide-memory textarea {font-weight:400}
+.guide-grid select,.guide-memory select,[data-preset] input {max-width:100%;min-width:0}
+.guide-choice {display:flex;gap:12px;align-items:baseline;border-top:1px solid var(--pf-line);padding:14px 0;line-height:1.55;cursor:pointer}
+.guide-choice span,.guide-choice small {display:block;white-space:pre-line;overflow-wrap:anywhere}
+.guide-choice input {flex:none;accent-color:var(--pf-acc-text);width:18px;height:18px}
+.guide-choice small {margin:5px 0}
+.guide-memory {margin-top:14px}
+.guide-memory details {border-top:1px solid var(--pf-line)}
+.guide-memory ol {padding-inline-start:22px}
+.guide-memory li {line-height:1.55;overflow-wrap:anywhere}
+.guide-memory blockquote {font-size:16px;line-height:1.6;margin:6px 0 18px;padding-inline-start:12px;border-inline-start:3px solid var(--pf-acc)}
+.guide-memory textarea {margin-bottom:8px}
+.craft-choices [data-attempt-field] {flex:1 1 190px;min-width:0}
+.craft-choices [data-attempt-field] label {display:block}
+@media (max-width:700px) {
+  .guide-memory .craft-review {padding:14px}
+  .guide-grid select,.guide-memory select,.guide-grid textarea,.guide-memory textarea {font-size:16px}
+}
+.guide-settings .guide-heading {display:block;margin:14px 0 7px}
+.guide-settings .pf-subtabs {gap:6px;padding-block:8px}
+.guide-settings .guide-grid textarea {min-height:96px}
+.guide-settings :is(#influences,#philosophy) {min-height:150px}
