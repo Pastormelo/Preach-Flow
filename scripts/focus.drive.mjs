@@ -46,7 +46,7 @@ try {
   await p.selectOption("[data-self]","2");
   await act("craft-review").click();
   await p.locator(".craft-review").waitFor();
-  assert.ok(requests[0].includes(quote) && requests[0].includes("Example mentor"));
+  assert.ok(requests[0].includes(quote) && !requests[0].includes("Example mentor"));
   assert.ok(!requests[0].includes("DO NOT SEND"));
   await p.reload();await p.locator(".desk-buttons .pf-btn-primary").click();await view("editor");
   assert.equal(await p.locator(".craft-review").count(),1);
@@ -123,7 +123,7 @@ try {
     await p.selectOption("[data-self]","1");
     await act("craft-review").click();
     await p.locator("[data-craft-current] .craft-review").waitFor();
-    assert.ok(requests.at(-1).includes("Test <strong>example"));
+    assert.ok(!requests.at(-1).includes("Test <strong>example"));
     assert.ok(!requests.at(-1).includes("PRIVATE reflection"));
   };
   await review("Acts 1:1-2","first");
@@ -289,6 +289,123 @@ try {
   await openStage();
   assert.equal(await response.innerText(),"");
   console.log("PASS all 14 stage tasks, privacy, request scope, evidence and stale work");
+  // The full review is independent of self ratings and private coaching data.
+  const assessments=[];
+  let reply="ok", unblock, received;
+  await p.route("**/api/review",async route=>{
+    const input=route.request().postDataJSON();
+    assessments.push(input);
+    const ratings=input.criteria.map(({id})=>({id,level:id==="illustration"?4:3,
+      quote:id==="gospel"?"This quotation is invented.":"The opening of the manuscript.",
+      verse:id==="faithful"?(reply==="badverse"?"Invented Scripture":"sample Scripture wording"):"",
+      second:"",reason:"A <b>specific</b> test observation.",drill:"Trace the argument aloud.",test:"Can you repeat this unaided?"}));
+    if (reply==="slow") await new Promise(r=>{unblock=r;received();});
+    return route.fulfill({json:{text:JSON.stringify({ratings:reply==="partial"?ratings.slice(1):ratings})}});
+  });
+  const report=p.locator("[data-report]");
+  const form=report.locator(".report-form");
+  const card=report.locator(".report-card").first();
+  const status=report.locator("[data-report-status]");
+  const row=id=>card.locator('[data-criterion="'+id+'"]');
+  const openReport=async()=>{
+    await view("editor");
+    await report.locator(":scope > summary").click();
+  };
+  const config=async type=>{
+    await form.locator("[data-report-attempt]").selectOption(type);
+    await act("report-focus").selectOption("application");
+    await form.locator("[data-report-self]").selectOption("2");
+  };
+  const submit=()=>act("report-run").click();
+  const saved=()=>status.getByText(/Saved with this sermon/).waitFor();
+  await p.evaluate(()=>{
+    const profile=window.__pf.state.preachingProfile;
+    profile.rubric={tone:false};
+    profile.rubricCustom=["A custom standard"];
+  });
+  await setWork();
+  await switchStage(2);
+  if (!await stagePanel.evaluate(el=>el.open)) await openStage();
+  await act("open-assessment").click();
+  await submit();
+  assert.equal(assessments.length,0);
+  await config("first");
+  await form.locator("[data-report-map]").check();
+  await submit();await saved();
+  assert.deepEqual(Object.keys(assessments[0]).sort(),["criteria","mode","passage","passageText","sermon"]);
+  assert.doesNotMatch(JSON.stringify(assessments[0]),/PRIVATE|strong>|Changed mentor|Guide 3|One repeated word/);
+  assert.match(assessments[0].passageText,/sample Scripture/);
+  assert.ok(assessments[0].criteria.some(c=>c.label==="A custom standard"));
+  assert.ok(!assessments[0].criteria.some(c=>["tone","length"].includes(c.id)));
+  assert.match(await card.innerText(),/Guide 3\/4.*You 2\/4/);
+  assert.match(await row("faithful").innerText(),/3\/4/);
+  assert.match(await row("gospel").innerText(),/Unassessed/);
+  assert.match(await row("illustration").innerText(),/Unassessed/);
+  assert.equal(await card.locator(".report-focus p b").filter({hasText:"specific"}).count(),0);
+  await card.getByText("Record the result",{exact:true}).click();
+  await act("report-outcome").fill("PRIVATE result");
+  await act("report-listener").fill("PRIVATE listener");
+  await row("application").locator("summary").click();
+  await row("application").locator("textarea").fill("PRIVATE reason");
+  await row("application").locator("[data-action=report-dispute]").click();
+  assert.match(await row("application").innerText(),/Disputed/);
+  await row("application").locator("[data-action=report-dispute]").click();
+  for(const width of [320,390,768,1280]) {
+    await p.setViewportSize({width,height:844});
+    assert.ok(await p.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1),"assessment overflow "+width);
+  }
+  await p.reload();await go("editor");
+  await report.locator(":scope > summary").click();
+  await card.getByText("Record the result",{exact:true}).click();
+  assert.equal(await act("report-outcome").inputValue(),"PRIVATE result");
+  assert.equal(await act("report-listener").inputValue(),"PRIVATE listener");
+  assert.match(await editor.innerText(),/PRIVATE personal note/);
+  await editor.fill("The opening of the manuscript. My own revision.");
+  await report.getByText("Review another draft",{exact:true}).click();
+  assert.equal(await form.locator('[value="first"]').count(),0);
+  await config("revised");await form.locator("[data-report-map]").check();
+  reply="partial";await submit();await status.getByText(/No assessment saved/).waitFor();
+  assert.equal(await report.locator(".report-card").count(),1);
+  reply="slow";
+  const hold=async()=>{
+    unblock=null;
+    const ready=new Promise(r=>received=r);
+    await submit();await ready;
+    assert.ok(unblock);
+  };
+  await hold();await editor.fill("The opening of the manuscript. Changed draft.");unblock();
+  await status.getByText(/changed/).waitFor();
+  await hold();await p.evaluate(()=>window.__pf.ui.auth.user={id:"different"});unblock();
+  await status.getByText(/changed/).waitFor();
+  await p.evaluate(()=>window.__pf.ui.auth.user=null);
+  assert.equal(await report.locator(".report-card").count(),1);
+  reply="badverse";await submit();await saved();
+  assert.doesNotMatch(JSON.stringify(assessments.at(-1)),/PRIVATE|Trace the argument/);
+  assert.match(await row("faithful").innerText(),/Unassessed/);
+  assert.match(await card.innerText(),/Before revision/);
+  assert.equal(await report.locator(".report-card").count(),2);
+  await row("application").locator("summary").click();
+  await row("application").locator("[data-action=report-history]").click();
+  assert.match(await memory.innerText(),/1 of 3 passages/);
+  await go("editor");await report.locator(":scope > summary").click();
+  p.once("dialog",d=>d.accept());
+  await act("report-delete").click();
+  assert.equal(await report.locator(".report-card").count(),1);
+  assert.match(await editor.innerText(),/Changed draft/);
+  for (const [passage,type] of [["Mark 1:1-3","first"],["Acts 10:1-4","delivered"],["Luke 10:25–37","first"],["Titus 2:11-14","first"]]) {
+    await create(passage);await setWork();await openReport();
+    await config(type);await submit();await saved();
+    assert.equal(assessments.at(-1).passageText,"");
+    assert.match(await row("faithful").innerText(),/Unassessed/);
+  }
+  await row("application").locator("summary").click();
+  await row("application").locator("[data-action=report-history]").click();
+  assert.match(await memory.innerText(),/3 of 3 passages/);
+  assert.match(await memory.innerText(),/Possible strength/);
+  const samples=await memory.locator("ol").innerText();
+  assert.doesNotMatch(samples,/Acts 10/);
+  assert.match(samples,/Mark 1/);
+  console.log("PASS versioned assessments, quote and map checks, stale requests, private follow-up, independent comparison");
   assert.deepEqual(errors,[]);
   console.log("PASS search focus, responsive layout, self-rating, exact quotes, history, privacy and manuscript integrity");
 } finally { await browser.close(); }

@@ -2,6 +2,15 @@
 import {readFileSync} from "node:fs";
 import assert from "node:assert/strict";
 import {JSDOM} from "jsdom";
+import reviewHandler from "../api/review.js";
+const criterion={id:"bigidea",label:"One main idea",anchors:["a","b","c","d"]};
+const input={mode:"manuscript-1",sermon:"The manuscript.",passage:"James 1",criteria:[criterion]};
+const options=reviewHandler.reviewOptions({...input,self:1,listener:"PRIVATE",history:"PRIVATE"});
+assert.doesNotMatch(JSON.stringify(options),/PRIVATE/);
+assert.equal(JSON.parse(options.messages[0].content).sermon,input.sermon);
+assert.match(options.system,/MANUSCRIPT ASSESSMENT/);
+assert.throws(()=>reviewHandler.reviewOptions({...input,sermon:" "}));
+assert.match(reviewHandler.reviewOptions({sermon:"A prior client"}).messages[0].content,/A prior client/);
 const dom=new JSDOM('<div id="app"></div>',{runScripts:"outside-only",url:"http://localhost/app",pretendToBeVisual:true});
 const w=dom.window,d=w.document,errors=[];
 w.addEventListener("error",e=>errors.push(e.message));
@@ -68,6 +77,10 @@ try {
   const review = {level:1, skill:"Transitions", when:1, self:2, attempt:"first", quote:"PRIVATE excerpt",
     reflection:"PRIVATE reflection", reason:"PRIVATE reason", drill:"PRIVATE drill", test:"PRIVATE test"};
   active().craftReviews = [review];
+  active().assessments = [{id:"demo",when:2,focus:"transitions",version:"manuscript-1",
+    passage:"Romans 2",revision:"2-x",attempt:"first",rows:[{...review,id:"transitions",label:"Transitions",
+      verse:"",second:"",outcome:"PRIVATE result",listener:"PRIVATE listener"}]}];
+  assert.equal(qa.normalizeSermon(active()).assessments[0].rows[0].outcome,"PRIVATE result");
   for(const kind of qa.SHARE_KINDS) assert.doesNotMatch(JSON.stringify(qa.buildSharePayload(active(),kind.key)),/PRIVATE/);
   const original = samples.slice();
   const sample = (id,passage)=>({id,passage,craftReviews:[{...review,when:id}]});
@@ -88,6 +101,8 @@ try {
   samples.at(-1).craftReviews[0].level=4;
   assert.equal(qa.practiceEvidence("Transitions").pattern,"");
   assert.doesNotMatch(qa.profileSummaryLines().join(" "),/growth area/);
+  samples.at(-1).craftReviews[0].version="manuscript-1";
+  assert.equal(qa.practiceEvidence("Transitions").samples.length,1);
   samples.splice(0,samples.length,...original);
   assert.deepEqual(errors,[]);
   console.log("PASS sermon workflow, private writing, all share payloads, notes, timers, imports, search, logos and rehearsal.");
