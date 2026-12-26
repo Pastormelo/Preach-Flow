@@ -152,6 +152,36 @@ await page.fill("#new-series", "Family Matters");
 await page.click("button[type=submit]");
 await page.waitForTimeout(700);
 check("a new sermon opens four preparation stages", (await page.locator(".flow-stages button").count()) === 4);
+{
+  const original = page.viewportSize();
+  await page.locator(".flow-stages button").nth(2).click();
+  const card = page.locator(".pf-writer-card");
+  check("Prep spellchecks the shared manuscript", await card.locator("[contenteditable]").evaluate(el => el.spellcheck));
+  for (const [width,height] of [[320,568],[390,844],[568,320],[768,1024]]) {
+    await page.setViewportSize({width,height});
+    const trigger = card.locator('[data-editor-menu="style"]');
+    await trigger.evaluate(el => el.scrollIntoView({block:"center"}));
+    await trigger.click();
+    const bounds = await card.locator("#writing-style").evaluate(menu => {
+      const box = menu.getBoundingClientRect();
+      const parent = menu.closest(".pf-writer-card").getBoundingClientRect();
+      const buttons = [...menu.querySelectorAll("button")].filter(btn => btn.offsetWidth);
+      const reachable = buttons.every(button => {
+        button.scrollIntoView({block:"nearest"});
+        const r = button.getBoundingClientRect();
+        return button.contains(document.elementFromPoint(r.x + r.width/2, r.y + r.height/2));
+      });
+      return {fits:box.left >= Math.max(0,parent.left) && box.right <= Math.min(innerWidth,parent.right) &&
+        box.bottom <= Math.min(innerHeight,parent.bottom) && menu.scrollWidth <= menu.clientWidth,
+        left:box.left, right:box.right, reachable, buttons:buttons.length};
+    });
+    check("All Prep styles fit inside the card at " + width, bounds.fits && bounds.reachable &&
+      bounds.buttons === (width < 600 ? 6 : 2), JSON.stringify(bounds));
+    await page.keyboard.press("Escape");
+  }
+  await page.setViewportSize(original);
+  await page.locator(".flow-stages button").first().click();
+}
 await page.click('[data-action="flow-guide"]');
 check("the optional detailed guide opens", (await page.locator(".pf-ws-grid").count()) === 1);
 check("compact strip identifies the sermon", /Ephesians 3:1-13/.test(await page.locator(".sermon-switch").innerText()));
@@ -292,7 +322,7 @@ for (const selector of ['.pf-nav-btn[data-view="journal"]', '.pf-nav-btn[data-vi
     const s = state.sermons[0];
     s.title = "A longer sermon title that must leave room for the timer and controls";
     s.notes.manuscript = "<h2>Opening</h2>" + "<p>Go back to the text and see how the sentence begins.</p>".repeat(550)
-      + '<div class="pf-b pf-b-illustration">An example.</div><div class="pf-b pf-b-application">A question.</div>';
+      + '<div class="pf-b pf-b-note">Private reminder.</div><div class="pf-b pf-b-illustration">An example.</div><div class="pf-b pf-b-application">A question.</div>';
     render();
   });
   for (const theme of ["dark", "light"]) {
@@ -350,6 +380,16 @@ for (const selector of ['.pf-nav-btn[data-view="journal"]', '.pf-nav-btn[data-vi
     await page.locator('.sermon-links [data-action="nav-menu"]').click();
     await action(shortcut).click();
     const ready = await page.locator(panel).evaluate(el => el.open && document.activeElement === el.querySelector("summary"));
+    await page.evaluate(reload => {
+      const {state, render} = window.__pf;
+      if (reload) state.sermons = structuredClone(state.sermons);
+      else state.theme = state.theme === "light" ? "dark" : "light";
+      render();
+    }, shortcut === "open-skill");
+    const kept = await page.locator(".back-to-writing").isVisible() &&
+      await page.locator(panel).evaluate(el => el.open && el.previousElementSibling.matches(".back-to-writing"));
+    check(shortcut + " keeps the open panel and return after a redraw", kept);
+    if (!kept) continue;
     await page.locator(".back-to-writing").click();
     check(shortcut + " opens the existing panel and returns to the same selection", ready &&
       await page.evaluate(y => scrollY === y && getSelection().toString() === "Go back", from));
@@ -385,6 +425,18 @@ for (const selector of ['.pf-nav-btn[data-view="journal"]', '.pf-nav-btn[data-vi
   const canceled = await position();
   check("Cancel restores the selection inside formatted text", stayedPut(formatted, bible) && stayedPut(formatted, canceled),
     JSON.stringify({formatted, bible, dialogY, canceled}));
+  for (const [format,close] of [["doc","Cancel"],["pdf","backdrop"],["pdf","Escape"]]) {
+    await menu("export").click();
+    await action("editor-export-" + format).click();
+    const overlay = page.locator('[data-overlay][data-action="export-confirm-cancel"]');
+    const privateByDefault = !await overlay.locator("input").isChecked();
+    if (close === "Escape") await page.keyboard.press("Escape");
+    else if (close === "backdrop") await overlay.click({position:{x:3,y:3}});
+    else await overlay.getByRole("button", {name:"Cancel"}).click();
+    const closed = !await overlay.isVisible();
+    check("Dismissing " + format + " via " + close + " restores the selected words and focus",
+      privateByDefault && closed && stayedPut(canceled, await position()));
+  }
   await menu("bible").click();
   await action("open-scripture").click();
   await action("scripture-text").fill("Test passage for the manuscript.");
@@ -403,6 +455,15 @@ for (const selector of ['.pf-nav-btn[data-view="journal"]', '.pf-nav-btn[data-vi
   const counted = await page.waitForFunction(twoMoreWords, count, {timeout:3000}).catch(() => false);
   check("Live word count includes the last two typed words", Boolean(counted));
   check("Writing retains the assessment and practice panels", await page.locator("[data-report], [data-craft]").count()===2);
+  await page.locator('.sermon-links [data-action="nav-menu"]').click();
+  await action("open-skill").click();
+  await page.evaluate(() => {
+    const { state, render } = window.__pf;
+    state.sermons[0].notes.manuscript += "<p>A newer draft.</p>";
+    render();
+  });
+  check("Coaching discards the previous return point when the draft changes",
+    await page.locator(".back-to-writing").isHidden() && (await editor.innerText()).endsWith("A newer draft."));
   await page.evaluate(()=>scrollTo(0,0));
   await page.setViewportSize({width:834,height:1112});
 }
