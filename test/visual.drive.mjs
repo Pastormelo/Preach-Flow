@@ -354,22 +354,37 @@ for (const selector of ['.pf-nav-btn[data-view="journal"]', '.pf-nav-btn[data-vi
     check(shortcut + " opens the existing panel and returns to the same selection", ready &&
       await page.evaluate(y => scrollY === y && getSelection().toString() === "Go back", from));
   }
-  const y = await mark();
+  // Observe the selected paragraph as well as the viewport. A toolbar can
+  // change the document layout even if the window never scrolls.
+  const position = () => editor.evaluate(el => ({
+    y: scrollY, top: el.children[48].getBoundingClientRect().top,
+    selected: getSelection().toString(), focused: document.activeElement === el
+  }));
+  const stayedPut = (before, after) => before.y === after.y && Math.abs(before.top - after.top) < 1 &&
+    after.selected === "Go back" && after.focused;
+  await mark();
+  const before = await position();
   await menu("style").click();
+  const style = await position();
   await menu("export").click();
-  check("Only one writing menu opens and the selection stays put",
-    await page.locator(".writing-tools [aria-expanded=true]").count() === 1 &&
-    await page.locator("#writing-export button:visible").count() === 4 &&
-    await page.evaluate(y=>window.getSelection().toString()==="Go back" && scrollY===y,y));
+  const exported = await position();
+  const expanded = await page.locator(".writing-tools [aria-expanded=true]").count();
+  const formats = await page.locator("#writing-export button:visible").count();
+  check("Only one writing menu opens and the selection stays put", expanded === 1 && formats === 4 &&
+    stayedPut(before, style) && stayedPut(before, exported), JSON.stringify({before, style, exported, expanded, formats}));
   await page.keyboard.press("Escape");
   await page.locator('.writing-tools [data-format="bold"]').click();
   check("Bold affects the selected words only", await editor.evaluate(el => el.children[48].querySelector("b,strong")?.textContent === "Go back"));
+  const formatted = await position();
   await menu("bible").click();
+  const bible = await position();
   await action("open-scripture").click();
   await action("scripture-text").fill("Temporary verse");
+  const dialogY = await page.evaluate(() => scrollY);
   await page.locator('button[data-action="scripture-close"]').click();
-  check("Cancel restores the selection inside formatted text", await page.evaluate(y =>
-    getSelection().toString()==="Go back" && scrollY===y && document.activeElement.matches(".pf-doc-canvas"),y));
+  const canceled = await position();
+  check("Cancel restores the selection inside formatted text", stayedPut(formatted, bible) && stayedPut(formatted, canceled),
+    JSON.stringify({formatted, bible, dialogY, canceled}));
   await menu("bible").click();
   await action("open-scripture").click();
   await action("scripture-text").fill("Test passage for the manuscript.");
