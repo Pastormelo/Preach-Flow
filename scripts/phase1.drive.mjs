@@ -1471,6 +1471,145 @@ try {
     assert.equal(serverTable.get(packPendingTok).revoked, true, "Revoke pending must revoke the committed server token");
   });
 
+  // 16. Preview live link must show actual server-published content (not edited local manuscript) and accurate unavailable states
+  await runCheck("16. Preview live link fetches server-published content, labels local drafts accurately, and shows unavailable state on failure", async () => {
+    const LOCAL_EDITED_PROSE = "Updated local manuscript after deleting the personal note locally.";
+    const SERVER_PUBLISHED_PROSE = "Older published sermon body still live on the server.";
+
+    await page.evaluate(({ privateNote, localProse, serverProse }) => {
+      window.__pf.ui.auth.user = { id: "user-A" };
+      window.__pf.__rpcCalls = [];
+      window.__pf.__rpcMode = "ok";
+      window.__pf.__serverPublishedPayload = {
+        v: 1,
+        kind: "preacher",
+        label: "Preacher Link",
+        header: {
+          title: "No Condemnation",
+          passage: "Romans 8:1-4",
+          series: "",
+          date: "2026-01-10",
+          bigIdea: "In Christ there is no condemnation.",
+        },
+        blocks: [
+          {
+            label: "1. Introduction",
+            text: `${serverProse}\n\n${privateNote}`,
+          },
+        ],
+        updatedAt: "2026-01-01T12:00:00Z",
+      };
+      window.__pf.ui.auth.client = {
+        from: () => ({
+          upsert: async (row) => ({ data: [row], error: null }),
+          update: () => {
+            const chain = {
+              eq: () => chain,
+              select: async () => ({ data: null, error: { message: "simulated server update rejection" } }),
+            };
+            return chain;
+          },
+        }),
+        rpc: async (fn, args) => {
+          window.__pf.__rpcCalls.push({ fn, args });
+          if (window.__pf.__rpcMode === "error") {
+            return { data: null, error: { message: "simulated rpc network error" } };
+          }
+          if (window.__pf.__rpcMode === "throw") {
+            throw new Error("simulated network drop");
+          }
+          if (window.__pf.__rpcMode === "null") {
+            return { data: null, error: null };
+          }
+          return { data: window.__pf.__serverPublishedPayload, error: null };
+        },
+      };
+
+      const sermonA = window.__pf.state.sermons.find((x) => x.passage === "Romans 8:1-4");
+      // Edit local manuscript to REMOVE the personal note block completely
+      sermonA.notes.manuscript = `<h2>1. Introduction</h2><p>${localProse}</p>`;
+      sermonA.shareLinks.preacher = {
+        token: "live-preview-tok",
+        createdAt: "2026-01-01T00:00:00Z",
+        updatedAt: "2026-01-01T12:00:00Z",
+        expiresAt: "",
+        revoked: false,
+        dirty: true,
+        sections: { notes: true, personal: true, timer: true },
+        publishedSections: { notes: true, personal: true, timer: true },
+      };
+      window.__pf.state.activeId = sermonA.id;
+      window.__pf.state.view = "sharing";
+      window.__pf.render();
+    }, { privateNote: PRIVATE_NOTE, localProse: LOCAL_EDITED_PROSE, serverProse: SERVER_PUBLISHED_PROSE });
+
+    // Attempt to publish without personal notes -> server rejects update
+    await page.locator('[data-preacher-legacy-warning] [data-action="share-exclude-personal"][data-kind="preacher"]').click();
+    await page.waitForFunction(() => !document.querySelector('[data-action="share-exclude-personal"][data-kind="preacher"]')?.disabled);
+
+    // 16a. Click "Preview live link" -> MUST display actual server-published content (still containing PRIVATE_NOTE), NOT edited local manuscript
+    const [livePopup] = await Promise.all([
+      page.waitForEvent("popup"),
+      page.locator('[data-preacher-legacy-warning] [data-action="share-preview"][data-kind="preacher"][data-mode="published"]').click(),
+    ]);
+    await livePopup.waitForFunction(() => !document.body.innerText.includes("Loading live published"), { timeout: 3000 });
+    const liveText = await livePopup.locator("body").innerText();
+    await livePopup.close();
+
+    const rpcCalls = await page.evaluate(() => window.__pf.__rpcCalls);
+    assert.ok(
+      rpcCalls.some((c) => c.fn === "preach_flow_get_shared_view" && c.args?.share_token === "live-preview-tok"),
+      "Preview live link must query preach_flow_get_shared_view with the active share token",
+    );
+    assert.ok(liveText.includes(PRIVATE_NOTE), "Preview live link must display the personal note still published on the server");
+    assert.ok(liveText.includes(SERVER_PUBLISHED_PROSE), "Preview live link must display server-published text");
+    assert.ok(!liveText.includes(LOCAL_EDITED_PROSE), "Preview live link must NOT display unpushed local manuscript edits");
+    assert.ok(!/The live link shows the same content/i.test(liveText), "Preview live link must not show the misleading local-preview footer assurance");
+
+    // 16b. Local draft preview must be clearly labeled and NOT claim the live link shows the same content
+    const [draftPopup] = await Promise.all([
+      page.waitForEvent("popup"),
+      page.locator('.pf-share-card').first().locator('[data-action="share-preview"][data-kind="preacher"]:not([data-mode="published"])').click(),
+    ]);
+    await draftPopup.waitForLoadState("domcontentloaded");
+    const draftText = await draftPopup.locator("body").innerText();
+    await draftPopup.close();
+
+    assert.ok(draftText.includes(LOCAL_EDITED_PROSE), "Local draft preview should display current local manuscript edits");
+    assert.match(draftText, /local draft preview/i, "Local draft preview must be clearly labeled as a local draft preview");
+    assert.ok(!/The live link shows the same content/i.test(draftText), "Local draft preview must NOT falsely assure that the live link shows the same content");
+
+    // 16c. When server retrieval fails (error, null, or disconnected client), Preview live link must show an accurate unavailable message and NEVER local content
+    for (const mode of ["error", "throw", "null", "no-client"]) {
+      await page.evaluate((m) => {
+        if (m === "no-client") {
+          window.__pf.__savedClient = window.__pf.ui.auth.client;
+          window.__pf.ui.auth.client = null;
+        } else {
+          if (window.__pf.__savedClient) {
+            window.__pf.ui.auth.client = window.__pf.__savedClient;
+            window.__pf.__savedClient = null;
+          }
+          window.__pf.__rpcMode = m;
+        }
+      }, mode);
+
+      const [errPopup] = await Promise.all([
+        page.waitForEvent("popup"),
+        page.locator('[data-preacher-legacy-warning] [data-action="share-preview"][data-kind="preacher"][data-mode="published"]').click(),
+      ]);
+      await errPopup.waitForFunction(() => !document.body.innerText.includes("Loading live published"), { timeout: 3000 });
+      const errText = await errPopup.locator("body").innerText();
+      const hasUnavailableAttr = (await errPopup.locator("[data-preview-unavailable]").count()) === 1;
+      await errPopup.close();
+
+      assert.equal(hasUnavailableAttr, true, `Unavailable marker missing for live preview failure mode: ${mode}`);
+      assert.match(errText, /unavailable|could not retrieve/i, `Expected accurate unavailable message for mode: ${mode}`);
+      assert.ok(!errText.includes(LOCAL_EDITED_PROSE), `Failed live preview (${mode}) must NEVER fall back to local manuscript text`);
+      assert.ok(!/The live link shows the same content/i.test(errText), `Failed live preview (${mode}) must not claim live content matches local draft`);
+    }
+  });
+
   assert.deepEqual(pageErrors, [], `Unexpected page errors: ${pageErrors.join("; ")}`);
 } finally {
   await browser.close();

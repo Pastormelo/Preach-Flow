@@ -9027,13 +9027,10 @@ function sharePlain(value) {
 }
 
 // Build exactly what a link is allowed to carry - and nothing else.
-function buildSharePayload(sermon, kind, options = {}) {
+function buildSharePayload(sermon, kind) {
   const link = shareLink(sermon, kind);
   const def = SHARE_KINDS.find((item) => item.key === kind);
-  const on = (key) =>
-    options.usePublished
-      ? sharePublishedSectionEnabled(def, link, key)
-      : shareSectionEnabled(def, link, key);
+  const on = (key) => shareSectionEnabled(def, link, key);
   const bigIdea = worksheetValue(sermon, "aim", "burden").trim();
   const header = {
     title: sermon.title || "",
@@ -9264,16 +9261,34 @@ async function revokeSharedView(sermon, kind) {
   return { ok: true, message: "Link revoked - it no longer resolves." };
 }
 
-// Local read-only preview of exactly what a link would show - works
-// offline and without an account.
-function openSharePreview(sermon, kind, options = {}) {
-  const payload = buildSharePayload(sermon, kind, options);
-  const win = window.open("", "_blank");
-  if (!win) return;
-  const metaLine = [payload.header.passage, payload.header.series, payload.header.date].filter(Boolean).join(" · ");
-  // Match share.html exactly, so the preview shows what the link will show.
+function renderSharePreviewDocument(win, { title, kindBadge, payload, noteHtml, unavailableTitle, unavailableMessage }) {
+  if (!win || win.closed) return;
+  const header = payload?.header || {};
+  const blocks = Array.isArray(payload?.blocks) ? payload.blocks : [];
+  const metaLine = [header.passage, header.series, header.date].filter(Boolean).join(" · ");
+  const bodyHtml = unavailableMessage
+    ? `
+      <div class="paper">
+        <p class="kind">${escapeHtml(kindBadge)}</p>
+        <div class="err" data-preview-unavailable>
+          <h1>${escapeHtml(unavailableTitle || "Live published content unavailable")}</h1>
+          <p class="meta" style="margin-top:10px;">${escapeHtml(unavailableMessage)}</p>
+          <p class="note" style="margin-top:18px;">Local draft content is not shown here because it may differ from what is currently published.</p>
+        </div>
+      </div>`
+    : `
+      <div class="paper">
+        <p class="kind">${escapeHtml(kindBadge)}</p>
+        <h1>${escapeHtml(header.title || header.passage || "Sermon")}</h1>
+        ${metaLine ? `<p class="meta">${escapeHtml(metaLine)}</p>` : ""}
+        ${header.bigIdea ? `<p class="bigidea">${escapeHtml(header.bigIdea)}</p>` : ""}
+        ${blocks.map((block) => `<div class="section"><h2>${escapeHtml(block.label)}</h2>${formatGuideHtml(block.text)}</div>`).join("") || `<p class="note" style="margin-top:26px;">Nothing to show yet - draft the underlying resources first.</p>`}
+        ${noteHtml ? `<p class="note">${noteHtml}</p>` : ""}
+      </div>`;
+
+  win.document.open();
   win.document.write(`
-    <title>${escapeHtml(payload.label)} - preview</title>
+    <title>${escapeHtml(title)}</title>
     <style>
       :root { color-scheme: light dark; }
       * { box-sizing: border-box; }
@@ -9297,29 +9312,109 @@ function openSharePreview(sermon, kind, options = {}) {
       .pf-guide-doc li { margin: 5px 0; }
       .pf-guide-doc strong { font-weight: 800; }
       .pf-guide-doc h3, .pf-guide-doc h4, .pf-guide-doc h5 { margin: 14px 0 6px; font-size: 15px; }
+      .err { padding: 18px 20px; border: 1px solid #e0e5eb; border-left: 3px solid #dc6a12; }
       .note { margin-top: 40px; font-size: 12.5px; color: #5e6c7a; }
+      .note a { color: #dc6a12; }
       @media (prefers-color-scheme: dark) {
         body { background: #16181c; color: #ece9e2; }
         .paper { background: #1e2228; border-color: #343b44; }
         .meta, .note { color: #9aa2ad; }
         .section + .section { border-top-color: #343b44; }
+        .err { border-color: #343b44; border-left-color: #ff953e; }
       }
       @media (max-width: 640px) { .paper { padding: 28px 22px 36px; border-radius: 14px; } }
     </style>
     <body>
       <div class="topbar"><img src="./assets/preach-flow-mark.svg?v=open-word-1" alt="" /><span>Preach<b>Flow</b></span></div>
-      <div class="wrap">
-        <div class="paper">
-          <p class="kind">${escapeHtml(payload.label)} · preview</p>
-          <h1>${escapeHtml(payload.header.title || payload.header.passage || "Sermon")}</h1>
-          ${metaLine ? `<p class="meta">${escapeHtml(metaLine)}</p>` : ""}
-          ${payload.header.bigIdea ? `<p class="bigidea">${escapeHtml(payload.header.bigIdea)}</p>` : ""}
-          ${payload.blocks.map((block) => `<div class="section"><h2>${escapeHtml(block.label)}</h2>${formatGuideHtml(block.text)}</div>`).join("") || `<p class="note" style="margin-top:26px;">Nothing to show yet - draft the underlying resources first.</p>`}
-          <p class="note">Read-only preview. The live link shows the same content.</p>
-        </div>
-      </div>
+      <div class="wrap">${bodyHtml}</div>
     </body>`);
   win.document.close();
+}
+
+// Local draft preview (works offline) OR live published preview retrieved from
+// the read-only sharing endpoint (`preach_flow_get_shared_view`).
+async function openSharePreview(sermon, kind, options = {}) {
+  const def = SHARE_KINDS.find((item) => item.key === kind);
+  const label = def?.label || "Shared link";
+  const win = window.open("", "_blank");
+  if (!win) return;
+
+  if (!options.usePublished) {
+    const payload = buildSharePayload(sermon, kind);
+    renderSharePreviewDocument(win, {
+      title: `${payload.label} - local draft preview`,
+      kindBadge: `${payload.label} · local draft preview`,
+      payload,
+      noteHtml:
+        "Local draft preview built from your current local sermon edits and selected sections. This preview does not load from the server and may differ from any currently published live link until you create or update the link.",
+    });
+    return;
+  }
+
+  const link = shareLink(sermon, kind);
+  const token = link.token;
+  if (!token || link.revoked) {
+    renderSharePreviewDocument(win, {
+      title: `${label} - live published link unavailable`,
+      kindBadge: `${label} · live published link`,
+      unavailableTitle: "Live published content unavailable",
+      unavailableMessage: "This live link is not active on the server (it is unshared or has been revoked).",
+    });
+    return;
+  }
+  if (!ui.auth.client || typeof ui.auth.client.rpc !== "function") {
+    renderSharePreviewDocument(win, {
+      title: `${label} - live published link unavailable`,
+      kindBadge: `${label} · live published link`,
+      unavailableTitle: "Live published content unavailable",
+      unavailableMessage: "Could not retrieve the live published content right now. Sign in and check your connection, or open the published link URL directly when online.",
+    });
+    return;
+  }
+
+  win.document.open();
+  win.document.write(`<title>${escapeHtml(label)} - loading live published link</title><body style="font-family:system-ui,sans-serif;padding:32px;">Loading live published link…</body>`);
+  win.document.close();
+
+  try {
+    const { data, error } = await ui.auth.client.rpc("preach_flow_get_shared_view", { share_token: token });
+    if (win.closed) return;
+    if (error) {
+      renderSharePreviewDocument(win, {
+        title: `${label} - live published link unavailable`,
+        kindBadge: `${label} · live published link`,
+        unavailableTitle: "Live published content unavailable",
+        unavailableMessage: `Could not retrieve the live published content from the server (${error.message || "request failed"}). Try again when connected.`,
+      });
+      return;
+    }
+    if (!data) {
+      renderSharePreviewDocument(win, {
+        title: `${label} - live published link unavailable`,
+        kindBadge: `${label} · live published link`,
+        unavailableTitle: "Live published content unavailable",
+        unavailableMessage: "This published link is currently unavailable on the server. It may have been revoked, expired, or never published.",
+      });
+      return;
+    }
+    const publishedLabel = data.label || label;
+    const updatedText = data.updatedAt ? ` · last updated ${escapeHtml(new Date(data.updatedAt).toLocaleString())}` : "";
+    const liveUrl = shareUrl({ token });
+    renderSharePreviewDocument(win, {
+      title: `${publishedLabel} - live published link`,
+      kindBadge: `${publishedLabel} · live published link`,
+      payload: data,
+      noteHtml: `Live published content retrieved from the server${updatedText}. <a href="${attr(liveUrl)}" rel="noopener noreferrer">Open live share URL</a>`,
+    });
+  } catch (error) {
+    if (win.closed) return;
+    renderSharePreviewDocument(win, {
+      title: `${label} - live published link unavailable`,
+      kindBadge: `${label} · live published link`,
+      unavailableTitle: "Live published content unavailable",
+      unavailableMessage: `Could not retrieve the live published content from the server (${error?.message || "network error"}). Try again when connected.`,
+    });
+  }
 }
 
 function renderSharingCenter(active) {
@@ -9423,7 +9518,7 @@ function renderShareCard(active, def) {
                     : `<strong>Personal notes enabled:</strong> This published Preacher Link currently includes personal preaching notes.`
               }</p>
               <div class="pf-delivery-actions" style="margin-top:0;">
-                <button class="pf-btn pf-btn-ghost" data-action="share-preview" data-kind="${attr(def.key)}" data-mode="published">${pendingExcludePersonal ? "Preview live link" : "Preview"}</button>
+                <button class="pf-btn pf-btn-ghost" data-action="share-preview" data-kind="${attr(def.key)}" data-mode="published">Preview live link</button>
                 <button class="pf-btn" data-action="share-exclude-personal" data-kind="${attr(def.key)}" ${isBusy ? "disabled" : ""}>${busyOp === "update" ? "Updating…" : "Exclude personal notes & update"}</button>
                 <button class="pf-btn pf-btn-ghost pf-lib-delete" data-action="share-revoke" data-kind="${attr(def.key)}" ${isBusy ? "disabled" : ""}>${busyOp === "revoke" ? "Revoking…" : "Revoke"}</button>
               </div>
@@ -9487,14 +9582,15 @@ function renderShareCard(active, def) {
           <button class="pf-btn pf-btn-ghost" data-action="share-copy" data-kind="${attr(def.key)}">Copy link</button>
           <button class="pf-btn pf-btn-ghost" data-action="share-update" data-kind="${attr(def.key)}" ${isBusy ? "disabled" : ""}>${busyOp === "update" ? "Updating…" : "Update now"}</button>
           <button class="pf-btn pf-btn-ghost" data-action="share-regenerate" data-kind="${attr(def.key)}" ${isBusy ? "disabled" : ""}>${busyOp === "regenerate" ? "Regenerating…" : "Regenerate"}</button>
-          <button class="pf-btn pf-btn-ghost pf-lib-delete" data-action="share-revoke" data-kind="${attr(def.key)}" ${isBusy ? "disabled" : ""}>${busyOp === "revoke" ? "Revoking…" : "Revoke"}</button>`
+          <button class="pf-btn pf-btn-ghost pf-lib-delete" data-action="share-revoke" data-kind="${attr(def.key)}" ${isBusy ? "disabled" : ""}>${busyOp === "revoke" ? "Revoking…" : "Revoke"}</button>
+          <button class="pf-btn pf-btn-ghost" data-action="share-preview" data-kind="${attr(def.key)}" data-mode="published">Preview live link</button>`
             : `<button class="pf-btn pf-btn-primary" data-action="share-create" data-kind="${attr(def.key)}" ${isBusy ? "disabled" : ""}>${busyOp === "create" ? "Creating…" : hasPendingCreate ? "Retry create link" : "Create link"}</button>${
                 hasPendingCreate
                   ? `<button class="pf-btn pf-btn-ghost pf-lib-delete" data-action="share-revoke" data-kind="${attr(def.key)}" ${isBusy ? "disabled" : ""}>${busyOp === "revoke" ? "Revoking…" : "Revoke pending"}</button>`
                   : ""
               }`
         }
-        <button class="pf-btn pf-btn-ghost" data-action="share-preview" data-kind="${attr(def.key)}">Preview</button>
+        <button class="pf-btn pf-btn-ghost" data-action="share-preview" data-kind="${attr(def.key)}">Preview local draft</button>
       </div>
     </div>
   `;
