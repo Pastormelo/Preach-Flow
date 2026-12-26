@@ -8132,7 +8132,10 @@ body {
 .pf-root .manuscript-page .pf-doc-canvas:focus-visible {
   outline:0;box-shadow:inset 0 -2px var(--pf-acc)
 }
-.manuscript-page :is(.pf-doc-canvas > *,summary,textarea,select,button) {scroll-margin-block:120px 28px}
+/* Leave room above scrolling content. Applying this margin to the sticky
+   toolbar itself makes Chrome scroll the manuscript when a button is focused. */
+.manuscript-page :is(.pf-doc-canvas > *, .back-to-writing),
+.manuscript-page details :is(summary, textarea, select, button) {scroll-margin-block:120px 28px}
 .pf-root .writing-tools {
   --tool-height:44px;display:flex;flex-wrap:nowrap;gap:3px;align-items:center;
   justify-content:center;padding:3px 8px;background:var(--pf-bg);
