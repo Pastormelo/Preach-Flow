@@ -74,3 +74,25 @@ as $$
 $$;
 
 grant execute on function public.preach_flow_get_shared_view(text) to anon, authenticated;
+
+-- Once a shared view token is revoked, prevent any update or upsert (such as
+-- a delayed Follow Live update) from reactivating it. New links mint a new token.
+create or replace function public.preach_flow_prevent_share_reactivation()
+returns trigger
+language plpgsql
+set search_path = public
+as $$
+begin
+  if old.revoked = true and new.revoked = false then
+    raise exception 'Revoked share links cannot be reactivated; generate a new token instead.'
+      using errcode = 'check_violation';
+  end if;
+  return new;
+end;
+$$;
+
+drop trigger if exists preach_flow_no_share_reactivation on public.preach_flow_shared_views;
+create trigger preach_flow_no_share_reactivation
+before update on public.preach_flow_shared_views
+for each row
+execute function public.preach_flow_prevent_share_reactivation();

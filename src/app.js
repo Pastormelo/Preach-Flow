@@ -591,8 +591,8 @@ const ui = {
   practice: { running: false, seconds: 0 },
   pulpit: { mode: "live", section: 0, showSettings: false, startedAt: "", coachCollapsed: null },
   scripture: { show: false, ref: "", text: "", attribution: "", error: "", loading: false, slide: true, pulpit: true, production: true },
-  refine: null,
-  refineMenu: false,
+  exportConfirm: null,
+  sharePersonalConfirm: null,
   calImport: { show: false, text: "", rows: [], busy: false, gdocs: { open: false, loading: false, files: [], query: "", picked: {} } },
   reader: { show: false, reference: "", translation: "", verses: [], attribution: "", loading: false, error: "", translations: [], target: "" },
   newPassage: "",
@@ -649,6 +649,37 @@ const ui = {
     accessToken: "",
   },
 };
+
+const coachPending = new Map();
+let draftRequestToken = null;
+function isCoachLoading(sermon) {
+  return Boolean(sermon && coachPending.has(sermon.id));
+}
+
+const shareOps = new Map();
+const shareVersions = new Map();
+let followLiveTimer = null;
+function shareKey(sermonId, kind) {
+  return `${sermonId}:${kind}`;
+}
+function shareOp(sermonId, kind) {
+  return shareOps.get(shareKey(sermonId, kind))?.op || "";
+}
+function shareVersion(sermonId, kind) {
+  return shareVersions.get(shareKey(sermonId, kind)) || 0;
+}
+function bumpShareVersion(sermonId, kind) {
+  const key = shareKey(sermonId, kind);
+  const next = (shareVersions.get(key) || 0) + 1;
+  shareVersions.set(key, next);
+  return next;
+}
+function clearFollowLiveTimer() {
+  if (followLiveTimer) {
+    clearTimeout(followLiveTimer);
+    followLiveTimer = null;
+  }
+}
 
 // A short, voluntary coaching cycle. Nothing runs in the background.
 // Use the same criterion for a fresh attempt, then compare the two excerpts.
@@ -906,6 +937,14 @@ function applyStateSnapshot(snapshot) {
   state.preachingProfile = normalizePreachingProfile(snapshot?.preachingProfile);
   state.pulpitPrefs = normalizePulpitPrefs(snapshot?.pulpitPrefs);
   state.bibleProvider = normalizeBibleProvider(snapshot?.bibleProvider);
+  coachPending.clear();
+  draftRequestToken = null;
+  ui.drafting = "";
+  ui.exportConfirm = null;
+  ui.sharePersonalConfirm = null;
+  clearFollowLiveTimer();
+  shareOps.clear();
+  shareVersions.clear();
 }
 
 function normalizeSermon(sermon) {
@@ -1298,6 +1337,45 @@ function richHtmlToText(value) {
   return template.content.textContent.replace(/\n{3,}/g, "\n\n").trim();
 }
 
+function stripPersonalNotesHtml(html) {
+  if (!html) return "";
+  const temp = document.createElement("template");
+  temp.innerHTML = sanitizeRichHtml(html);
+  temp.content.querySelectorAll(".pf-b-note").forEach((node) => node.remove());
+  return temp.innerHTML;
+}
+
+function extractPersonalNotes(html) {
+  if (!html) return [];
+  const temp = document.createElement("template");
+  temp.innerHTML = sanitizeRichHtml(html);
+  return [...temp.content.querySelectorAll(".pf-b-note")]
+    .map((node) => richHtmlToText(node.innerHTML).trim())
+    .filter(Boolean);
+}
+
+function sermonPersonalNotes(sermon, scope = "manuscript") {
+  if (!sermon) return [];
+  if (scope === "manuscript") {
+    return extractPersonalNotes(phaseNoteHtml(sermon, manuscriptPhaseDef()));
+  }
+  const seen = new Set();
+  const notes = [];
+  for (const phase of PHASES) {
+    for (const note of extractPersonalNotes(phaseNoteHtml(sermon, phase))) {
+      if (seen.has(note)) continue;
+      seen.add(note);
+      notes.push(note);
+    }
+  }
+  return notes;
+}
+
+function phaseNoteHtmlForExport(sermon, phase, includePersonal = false) {
+  const raw = phaseNoteHtml(sermon, phase);
+  return includePersonal ? sanitizeRichHtml(raw) : stripPersonalNotesHtml(raw);
+}
+
 function getActive() {
   return state.sermons.find((sermon) => sermon.id === state.activeId) || null;
 }
@@ -1456,6 +1534,8 @@ function render() {
     ${ui.calImport.show ? renderCalImportModal() : ""}
     ${ui.reader.show ? renderReaderPanel() : ""}
     ${ui.confirmDeleteId ? renderConfirmDeleteModal() : ""}
+    ${ui.exportConfirm ? renderExportConfirmModal() : ""}
+    ${ui.sharePersonalConfirm ? renderSharePersonalConfirmModal() : ""}
     ${ui.scripture.show ? renderScriptureModal() : ""}
     ${renderOnboarding()}
   `;
@@ -2800,62 +2880,6 @@ function estPreachMinutes(words) {
   return words ? Math.max(1, Math.round(words / state.practiceWpm)) : 0;
 }
 
-// ---- Sermon Guide refinement tools ----
-// Selection- and section-based helps. Every result is a suggestion card the
-// preacher can copy, insert as a note, or dismiss - the manuscript is never
-// overwritten.
-const REFINE_ACTIONS = [
-  ["clarify", "Clarify this section", "Suggest how to make this clearer without changing the preacher's voice. Point at what is unclear and offer a clarified rendering as a suggestion - do not expand it."],
-  ["tighten", "Tighten wording", "Suggest a tighter version: remove filler, repetition, and unnecessary length while keeping the preacher's voice and conviction. Show the tightened text as a suggestion."],
-  ["transition", "Strengthen transition", "Evaluate the transition into and out of this section and suggest one or two stronger ways to connect the movements. Do not rewrite the sections themselves."],
-  ["check-text", "Check against the text", "Ask whether each claim here is clearly supported by the passage being preached. Flag anything the text does not say, and note what would need to change to stay faithful."],
-  ["big-idea", "Pressure-test the big idea", "Evaluate the sermon's big idea: faithful to the passage, clear, memorable, text-driven? Push where it is weak. Affirm what is genuinely strong."],
-  ["application", "Strengthen application", "Evaluate the application: specific and pastoral, or generic and religious? Suggest how to make it concrete for real people this week - name the kinds of people it should reach."],
-  ["gospel", "Check gospel clarity", "Evaluate whether grace, repentance, faith, and Christ come through clearly here - without forcing the text. Note what is missing or muddy."],
-  ["weak-spots", "Identify weak spots", "Find unclear logic, unsupported claims, thin application, overexplaining, missing transitions, or a vague call to respond. List them plainly with a pointer for each."],
-  ["preach-ready", "Make this more preach-ready", "Suggest how to improve this for oral delivery: shorter sentences, spoken cadence, concrete words - in the preacher's own voice, offered as a suggestion."],
-  ["questions", "Create discussion questions", "Draft four to six group discussion questions from this section: observation, meaning, application, and heart. Questions only - no commentary."],
-];
-
-async function runRefine(kind) {
-  if (!requireOpenAIKey()) return;
-  const active = getActive();
-  if (!active) return;
-  const def = REFINE_ACTIONS.find(([key]) => key === kind);
-  if (!def) return;
-  const selection = window.getSelection();
-  const raw = selection ? selection.toString().trim() : "";
-  const inEditor = raw && selection.anchorNode?.parentElement?.closest('[data-action="phase-editor"]');
-  const source = inEditor ? raw : phaseNoteText(active, manuscriptPhaseDef());
-  if (source.length > 80000) return showBanner("Select a shorter section. This draft exceeds 80,000 characters.");
-  const scope = inEditor ? "selected section" : "whole sermon";
-  if (!source.trim()) {
-    showBanner("Write something first - refinement works on your words.");
-    return;
-  }
-  const request = { loading:true, label:def[1], text:"", scope, sermonId:active.id };
-  ui.refine = request;
-  render();
-  try {
-    const response = await fetch("./api/draft", {
-      method: "POST",
-      headers: { "Content-Type": "application/json", ...openAIHeaders() },
-      body: JSON.stringify({
-        context: `${sermonDraftContext(active)}\n\nTHE PREACHER'S TEXT (${scope}):\n${source}`,
-        prompt: `${def[2]} Respond as a brief, concrete suggestion for the preacher to weigh - clearly theirs to accept or reject. Never present your words as the sermon itself.`,
-      }),
-    });
-    const data = await response.json();
-    if (ui.refine !== request) return;
-    ui.refine = { ...request, loading: false, label: def[1], text: data.text || "No suggestion came back - try again.", scope };
-  } catch {
-    if (ui.refine !== request) return;
-    ui.refine = null;
-    if (getActive()?.id === active.id) showBanner("Could not reach Sermon Guide.");
-  }
-  if (state.view === "editor" && getActive()?.id === active.id) render();
-}
-
 // A visible "Sermon Guide is working" state: a little book flipping pages
 // over a moving progress bar, so drafting never looks frozen.
 function renderDraftingIndicator(note) {
@@ -2868,32 +2892,6 @@ function renderDraftingIndicator(note) {
         <span class="pf-drafting-bar"><i></i></span>
       </span>
     </div>
-  `;
-}
-
-function renderRefineCard() {
-  const refine = ui.refine;
-  if (!refine || refine.sermonId !== getActive()?.id) return "";
-  return `
-    <section class="pf-card-box pf-refine-card" aria-live="polite">
-      <div class="pf-checklist-head" style="align-items:flex-start;">
-        <div style="min-width:0;">
-          <span class="pf-eyebrow pf-eyebrow-brand">Sermon Guide · ${escapeHtml(refine.label)}</span>
-          <p class="pf-helper" style="margin-top:2px;">Reviewing the ${escapeHtml(refine.scope)} - a suggestion, never an overwrite.</p>
-        </div>
-        <button class="pf-btn pf-btn-ghost" data-action="refine-dismiss">Dismiss</button>
-      </div>
-      ${
-        refine.loading
-          ? renderDraftingIndicator("Reading your manuscript and weighing the suggestion…")
-          : `
-        <div class="pf-review-result pf-review-rich" style="margin-top:6px;">${formatGuideHtml(refine.text)}</div>
-        <div class="pf-modal-actions" style="margin-top:12px;">
-          <button class="pf-btn" data-action="refine-copy">Copy suggestion</button>
-          <button class="pf-btn pf-btn-ghost" data-action="refine-insert-note">Insert as personal note</button>
-        </div>`
-      }
-    </section>
   `;
 }
 
@@ -3765,18 +3763,6 @@ function renderEditorPage(active) {
         data-phase="manuscript"
         aria-label="Sermon manuscript" data-placeholder="Start writing…"
       >${sanitizeRichHtml(phaseNoteHtml(active, manuscriptPhaseDef()))}</div>
-      <div class="pf-refine-launch">
-        <button class="pf-btn pf-btn-primary pf-refine-big" data-action="refine-menu">✦ Refine with Sermon Guide${ui.refineMenu ? "" : " ▾"}</button>
-        ${
-          ui.refineMenu
-            ? `<div class="pf-refine-options">
-                <p class="pf-helper" style="width:100%;margin:0 0 4px;">Select text in the manuscript to refine just that section, or run it on the whole sermon. Suggestions only - your words stay yours.</p>
-                ${REFINE_ACTIONS.map(([kind, label]) => `<button class="pf-refine-opt" data-action="refine" data-kind="${kind}">${label}</button>`).join("")}
-              </div>`
-            : ""
-        }
-      </div>
-      ${renderRefineCard()}
       ${reportPanel(active)}
       ${craftPanel(active)}
     </div>
@@ -3802,8 +3788,8 @@ function updateEditorStats() {
   }
 }
 
-function manuscriptDocHtml(sermon) {
-  const html = sanitizeRichHtml(phaseNoteHtml(sermon, manuscriptPhaseDef()));
+function manuscriptDocHtml(sermon, { includePersonal = false } = {}) {
+  const html = phaseNoteHtmlForExport(sermon, manuscriptPhaseDef(), includePersonal);
   return `
     <section class="sermon">
       <p class="eyebrow">${escapeHtml(sermon.series || "Sermon manuscript")}</p>
@@ -4591,7 +4577,7 @@ function previousInSeries(s){
   const prev=state.sermons.filter(p=>p.id!==s.id && p.series.trim().toLowerCase()===key && (p.date && (!s.date||p.date<s.date) || !p.date&&isPreachedSermon(p)))
     .sort((a,b)=>b.date.localeCompare(a.date))[0];
   if(!prev)return "";
-  const idea=worksheetValue(prev,"aim","burden")||phaseNoteText(prev,manuscriptPhaseDef()).slice(0,275);
+  const idea=worksheetValue(prev,"aim","burden")||guidePlainText(phaseNoteHtml(prev,manuscriptPhaseDef())).slice(0,275);
   const response=worksheetValue(prev,"aim","purpose");
   return `<details class="flow-fold"><summary>Previous in series · ${escapeHtml(prev.passage)}</summary>
     <b>${escapeHtml([prev.title,fmtDate(prev.date)].filter(Boolean).join(" · "))}</b><p>${escapeHtml(idea)}</p>
@@ -4734,10 +4720,7 @@ function suggestedGuideTask(s, stage) {
 }
 
 function guidePlainText(html) {
-  const temp = document.createElement("template");
-  temp.innerHTML = sanitizeRichHtml(html);
-  temp.content.querySelectorAll(".pf-b-note").forEach(node => node.remove());
-  return richHtmlToText(temp.innerHTML);
+  return richHtmlToText(stripPersonalNotesHtml(html));
 }
 
 function guideInputs(s, stage, key, excerpt) {
@@ -5850,7 +5833,7 @@ function renderCoachComposer(active, phase) {
           <button class="pf-coach-toggle" data-action="close-coach" title="Hide thread" aria-label="Hide coach thread">
             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>
           </button>
-          <button class="pf-coach-send" data-action="send" ${ui.loading || !ui.composer.trim() ? "disabled" : ""}>${ui.loading ? "…" : "Send"} <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="#20242A" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 2 11 13M22 2l-7 20-4-9-9-4z"/></svg></button>
+          <button class="pf-coach-send" data-action="send" ${isCoachLoading(active) || !ui.composer.trim() ? "disabled" : ""}>${isCoachLoading(active) ? "…" : "Send"} <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="#20242A" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 2 11 13M22 2l-7 20-4-9-9-4z"/></svg></button>
         </div>
       </div>
     </div>
@@ -5870,7 +5853,7 @@ function renderCoachPanel(active) {
             ? active.thread.map(renderMessage).join("")
             : `<div class="pf-msg-divider">Ask Sermon Guide for help with observation, structure, big idea, application, transitions, or sermon review.</div>`
         }
-        ${ui.loading ? `<div class="pf-msg coach"><div class="pf-msg-who">Sermon Guide</div><div class="pf-bubble">${loadingDots()}</div></div>` : ""}
+        ${isCoachLoading(active) ? `<div class="pf-msg coach"><div class="pf-msg-who">Sermon Guide</div><div class="pf-bubble">${loadingDots()}</div></div>` : ""}
       </div>
       <div class="pf-guide-disclaimer">Sermon Guide supports your preparation. It does not replace prayer, study, pastoral discernment, or the preacher's responsibility to rightly handle the Word.</div>
     </div>
@@ -7860,9 +7843,10 @@ function ministryStore(name, sermonId) {
   if (name === "impact" || name === "shepherd" || name === "pack" || name === "debrief") return sermon ? sermon[name] : null;
   if (name === "lens") return state.lens;
   if (name === "profile") return state.preachingProfile;
-  if (name === "series") return getSeries();
-  if (name === "series-formation") return getSeries()?.formation || null;
-  if (name === "series-outputs") return getSeries()?.outputs || null;
+  const series = sermonId ? state.series.find((item) => item.id === sermonId) : getSeries();
+  if (name === "series") return series || null;
+  if (name === "series-formation") return series?.formation || null;
+  if (name === "series-outputs") return series?.outputs || null;
   return null;
 }
 
@@ -7872,7 +7856,7 @@ function touchMinistryStore(name, sermonId) {
     sermon.updatedAt = new Date().toISOString();
   }
   if (name.startsWith("series")) {
-    const series = getSeries();
+    const series = sermonId ? state.series.find((item) => item.id === sermonId) : getSeries();
     if (series) series.updatedAt = new Date().toISOString();
   }
   saveState();
@@ -7965,9 +7949,9 @@ function lensSummaryLines() {
 function sermonDraftContext(sermon) {
   const lines = [activeContext(sermon)];
   const extras = [];
-  const manuscript = phaseNoteText(sermon, PHASES.find((phase) => phase.id === "manuscript"));
-  const invitation = phaseNoteText(sermon, PHASES.find((phase) => phase.id === "invitation"));
-  const applicationNote = phaseNoteText(sermon, PHASES.find((phase) => phase.id === "application"));
+  const manuscript = guidePlainText(phaseNoteHtml(sermon, PHASES.find((phase) => phase.id === "manuscript")));
+  const invitation = guidePlainText(phaseNoteHtml(sermon, PHASES.find((phase) => phase.id === "invitation")));
+  const applicationNote = guidePlainText(phaseNoteHtml(sermon, PHASES.find((phase) => phase.id === "application")));
   if (applicationNote.trim()) extras.push(`APPLICATION NOTES:\n${applicationNote.slice(0, 900)}`);
   if (invitation.trim()) extras.push(`INVITATION PLAN:\n${invitation.slice(0, 500)}`);
   if (manuscript.trim()) extras.push(`MANUSCRIPT EXCERPT:\n${manuscript.slice(0, 1400)}`);
@@ -7977,17 +7961,22 @@ function sermonDraftContext(sermon) {
 async function draftWithGuide(specKey) {
   const spec = DRAFT_SPECS[specKey];
   if (!spec || ui.drafting) return;
-  const store = ministryStore(spec.store);
-  if (!store) return;
+  const isSeriesSpec = spec.store.startsWith("series");
+  const active = getActive();
+  const series = getSeries();
+  const originTargetId = isSeriesSpec ? series?.id || "" : active?.id || "";
+  const store = ministryStore(spec.store, originTargetId);
+  if (!store || !originTargetId) return;
   if (!requireOpenAIKey()) return;
   if (ministryFilled(store, spec.key, spec.fields)) {
     const ok = confirm(`Replace your current "${spec.title}" draft with a fresh Sermon Guide draft?`);
     if (!ok) return;
   }
 
-  const active = getActive();
-  const series = getSeries();
-  const context = spec.store.startsWith("series")
+  const originUserId = ui.auth.user?.id || null;
+  const originValue = typeof store[spec.key] === "string" ? store[spec.key] : "";
+  const requestToken = genId();
+  const context = isSeriesSpec
     ? seriesDraftContext(series)
     : active
       ? sermonDraftContext(active)
@@ -7995,12 +7984,13 @@ async function draftWithGuide(specKey) {
   // A finished sermon is the source of truth; an in-progress one may need
   // starting points. Tell the Guide which situation it is in.
   const sermonComplete = active && (isPreachedSermon(active) || active.preached || progressPct(active) >= 100);
-  const grounding = spec.store.startsWith("series")
+  const grounding = isSeriesSpec
     ? ""
     : sermonComplete
       ? "\nThis sermon is COMPLETE. Build every field strictly from the sermon material provided: summarize, excerpt, and adapt the preacher's own words, points, and applications. Do not invent new ideas, illustrations, or applications that are not in the material."
       : "\nThis sermon is still in progress. Ground everything in the passage and the material provided; where material is thin you may draft modest starting points that follow the preacher's direction, clearly marked as suggestions to refine.";
 
+  draftRequestToken = requestToken;
   ui.drafting = specKey;
   render();
   try {
@@ -8012,18 +8002,32 @@ async function draftWithGuide(specKey) {
         prompt: `Draft the "${spec.title}" resource. ${spec.instructions || ""}${grounding}\nUse exactly these labeled fields, in this order, filling each with concrete, pastorally useful content drawn from the sermon material provided:\n${spec.fields.map((field) => `${field}:`).join("\n")}\nFormatting rules: write complete, polished sentences ready to hand to someone. Under a field, put each distinct item on its own line starting with "- " (a hyphen and a space); use plain paragraphs for single thoughts. Never use markdown headers, asterisks, or bold markers. Return only the labeled fields.`,
       }),
     });
+    if (!response.ok) throw new Error("Draft request failed");
     const data = await response.json();
+    if ((ui.auth.user?.id || null) !== originUserId || draftRequestToken !== requestToken) return;
+    const targetStore = ministryStore(spec.store, originTargetId);
+    if (!targetStore) return;
+    const currentValue = typeof targetStore[spec.key] === "string" ? targetStore[spec.key] : "";
+    if (currentValue !== originValue) {
+      showBanner("Your draft changed while Sermon Guide was working. Your edits were kept.");
+      return;
+    }
     if (data.text) {
-      store[spec.key] = data.text;
-      touchMinistryStore(spec.store);
+      targetStore[spec.key] = data.text;
+      touchMinistryStore(spec.store, originTargetId);
       showBanner(`Draft ready - review and adapt it before you use it.`);
     } else {
       showBanner("No draft came back. Try again.");
     }
   } catch {
-    showBanner("Could not reach Sermon Guide. Check your connection and key.");
+    if ((ui.auth.user?.id || null) === originUserId && draftRequestToken === requestToken) {
+      showBanner("Could not reach Sermon Guide. Check your connection and key.");
+    }
   } finally {
-    ui.drafting = "";
+    if (draftRequestToken === requestToken) {
+      draftRequestToken = null;
+      ui.drafting = "";
+    }
     render();
   }
 }
@@ -8058,6 +8062,12 @@ async function reviewSeriesArc(seriesId) {
   const series = getSeries(seriesId);
   if (!series || ui.drafting) return;
   if (!requireOpenAIKey()) return;
+  const originUserId = ui.auth.user?.id || null;
+  const originSeriesId = series.id;
+  const originArcAt = series.arcReviewAt || "";
+  const originArcText = series.arcReview || "";
+  const requestToken = genId();
+  draftRequestToken = requestToken;
   ui.drafting = "series-arc";
   render();
   try {
@@ -8070,15 +8080,24 @@ async function reviewSeriesArc(seriesId) {
           "Review this sermon series arc pastorally. Consider: Does the series have a clear progression? Are the sermons connected without being repetitive? Is the church being formed doctrinally and pastorally? Are we confronting sin and applying grace? Is there evangelistic clarity? Is there a clear landing point? Name what is strong first, then genuine gaps, then two or three practical suggestions. Observe and consider - no scores or grades.",
       }),
     });
+    if (!response.ok) throw new Error("Series review failed");
     const data = await response.json();
-    series.arcReview = data.text || "";
-    series.arcReviewAt = new Date().toISOString();
-    series.updatedAt = new Date().toISOString();
+    if ((ui.auth.user?.id || null) !== originUserId || draftRequestToken !== requestToken) return;
+    const target = state.series.find((item) => item.id === originSeriesId);
+    if (!target || (target.arcReviewAt || "") !== originArcAt || (target.arcReview || "") !== originArcText) return;
+    target.arcReview = data.text || "";
+    target.arcReviewAt = new Date().toISOString();
+    target.updatedAt = new Date().toISOString();
     saveState();
   } catch {
-    showBanner("Could not reach Sermon Guide.");
+    if ((ui.auth.user?.id || null) === originUserId && draftRequestToken === requestToken) {
+      showBanner("Could not reach Sermon Guide.");
+    }
   } finally {
-    ui.drafting = "";
+    if (draftRequestToken === requestToken) {
+      draftRequestToken = null;
+      ui.drafting = "";
+    }
     render();
   }
 }
@@ -8818,7 +8837,7 @@ const SHARE_KINDS = [
     desc: "A read-only Pulpit View for your own device or a backup - notes, Scripture, points, and timing.",
     sections: [
       ["notes", "Preaching notes (sections)", true],
-      ["personal", "Personal preaching notes", true],
+      ["personal", "Personal preaching notes", false],
       ["timer", "Timer settings", true],
     ],
   },
@@ -8876,16 +8895,127 @@ function shareToken() {
   return [...bytes].map((byte) => byte.toString(16).padStart(2, "0")).join("");
 }
 
+function shareDefaultSections(def) {
+  const sections = {};
+  (def?.sections || []).forEach(([key, , fallback]) => {
+    sections[key] = Boolean(fallback);
+  });
+  return sections;
+}
+
+function shareSectionsSnapshot(def, link, { legacyLiveFallback = false } = {}) {
+  const out = {};
+  (def?.sections || []).forEach(([key, , fallback]) => {
+    if (def.key === "preacher" && key === "personal") {
+      out[key] = legacyLiveFallback ? link?.sections?.personal === true : shareSectionEnabled(def, link, key);
+      return;
+    }
+    if (link?.sections && Object.prototype.hasOwnProperty.call(link.sections, key)) {
+      out[key] = Boolean(link.sections[key]);
+    } else {
+      out[key] = Boolean(fallback);
+    }
+  });
+  return out;
+}
+
+function ensurePublishedSections(def, link) {
+  if (!def || !link || !link.token || link.revoked) return null;
+  if (link.publishedSections && typeof link.publishedSections === "object") {
+    return link.publishedSections;
+  }
+  link.publishedSections = shareSectionsSnapshot(def, link, { legacyLiveFallback: true });
+  return link.publishedSections;
+}
+
+function sharePublishedSectionEnabled(def, link, key) {
+  if (!def || !link || !link.token || link.revoked) return false;
+  const published = ensurePublishedSections(def, link);
+  if (published && Object.prototype.hasOwnProperty.call(published, key)) {
+    return Boolean(published[key]);
+  }
+  const item = def.sections.find(([k]) => k === key);
+  return Boolean(item?.[2]);
+}
+
+function shareSectionsEqual(def, a, b) {
+  if (!def || !a || !b) return false;
+  return def.sections.every(([key]) => Boolean(a[key]) === Boolean(b[key]));
+}
+
+function getPendingShareToken(link, userId) {
+  if (!link?.pendingToken) return "";
+  if (link.pendingToken === link.token && link.revoked) return "";
+  if (link.pendingUserId && userId && link.pendingUserId !== userId) return "";
+  return link.pendingToken;
+}
+
+function ensurePendingShareToken(link, userId) {
+  const existing = getPendingShareToken(link, userId);
+  if (existing) {
+    if (!link.pendingCreatedAt) link.pendingCreatedAt = new Date().toISOString();
+    if (!link.pendingUserId && userId) link.pendingUserId = userId;
+    return { token: existing, createdAt: link.pendingCreatedAt };
+  }
+  const token = shareToken();
+  const createdAt = new Date().toISOString();
+  link.pendingToken = token;
+  link.pendingCreatedAt = createdAt;
+  link.pendingUserId = userId || "";
+  saveState();
+  return { token, createdAt };
+}
+
+function clearPendingShareToken(link) {
+  if (!link) return;
+  link.pendingToken = "";
+  link.pendingCreatedAt = "";
+  link.pendingUserId = "";
+}
+
 function shareLink(sermon, kind) {
   const def = SHARE_KINDS.find((item) => item.key === kind);
   const existing = sermon.shareLinks[kind];
-  if (existing && existing.sections) return existing;
-  const sections = {};
-  def.sections.forEach(([key, , fallback]) => {
-    sections[key] = fallback;
-  });
-  sermon.shareLinks[kind] = { token: "", createdAt: "", updatedAt: "", expiresAt: "", revoked: false, dirty: false, sections, ...(existing || {}) };
+  if (existing && existing.sections) {
+    if (existing.token && !existing.revoked && !existing.publishedSections) {
+      ensurePublishedSections(def, existing);
+    }
+    return existing;
+  }
+  const sections = shareDefaultSections(def);
+  sermon.shareLinks[kind] = {
+    token: "",
+    createdAt: "",
+    updatedAt: "",
+    expiresAt: "",
+    revoked: false,
+    dirty: false,
+    pendingToken: "",
+    pendingCreatedAt: "",
+    pendingUserId: "",
+    publishedSections: null,
+    sections,
+    ...(existing || {}),
+  };
+  if (sermon.shareLinks[kind].token && !sermon.shareLinks[kind].revoked && !sermon.shareLinks[kind].publishedSections) {
+    ensurePublishedSections(def, sermon.shareLinks[kind]);
+  }
   return sermon.shareLinks[kind];
+}
+
+function shareSectionEnabled(def, link, key) {
+  if (def?.key === "preacher" && key === "personal") {
+    if (link?.sections?.personal !== true) return false;
+    if (link.personalConfirmed === true) return true;
+    // Preserve accurate visibility for an already-published link without
+    // treating an inherited legacy default on an unshared/revoked sermon as consent.
+    return Boolean(link.token && !link.revoked);
+  }
+  if (link?.sections && Object.prototype.hasOwnProperty.call(link.sections, key)) {
+    return Boolean(link.sections[key]);
+  }
+  const item = def?.sections?.find(([k]) => k === key);
+  return Boolean(item?.[2]);
 }
 
 function shareUrl(link) {
@@ -8899,8 +9029,8 @@ function sharePlain(value) {
 // Build exactly what a link is allowed to carry - and nothing else.
 function buildSharePayload(sermon, kind) {
   const link = shareLink(sermon, kind);
-  const on = (key) => link.sections[key] !== false;
   const def = SHARE_KINDS.find((item) => item.key === kind);
+  const on = (key) => shareSectionEnabled(def, link, key);
   const bigIdea = worksheetValue(sermon, "aim", "burden").trim();
   const header = {
     title: sermon.title || "",
@@ -8931,7 +9061,7 @@ function buildSharePayload(sermon, kind) {
     }
     if (on("slides")) {
       const template = document.createElement("template");
-      template.innerHTML = sanitizeRichHtml(sermon.slidesDoc || generateSlidesDoc(sermon));
+      template.innerHTML = stripPersonalNotesHtml(sermon.slidesDoc || generateSlidesDoc(sermon));
       const text = [...template.content.querySelectorAll("p, li")].map((node) => node.textContent.trim()).filter(Boolean).join("\n");
       if (text) add("Slides", text);
     }
@@ -8979,60 +9109,186 @@ function shareReady() {
 }
 
 async function pushSharedView(sermon, kind, options = {}) {
+  const def = SHARE_KINDS.find((item) => item.key === kind);
   const link = shareLink(sermon, kind);
-  if (!link.token) return false;
+  const isCreate = Boolean(options.create);
+  const token = isCreate ? options.token : link.token;
+  if (!token) return false;
+  if (!isCreate && link.revoked) return false;
+  if (options.background && shareOp(sermon.id, kind)) return false;
   if (!shareReady()) {
-    showBanner("Sign in and sync this sermon to create live share links.");
+    if (!options.background) showBanner("Sign in and sync this sermon to create live share links.");
     return false;
   }
+  const originUserId = ui.auth.user.id;
+  const originSermonId = sermon.id;
+  const expectedVersion = options.expectedVersion ?? shareVersion(originSermonId, kind);
+  const pushedSections = shareSectionsSnapshot(def, link);
   const payload = buildSharePayload(sermon, kind);
   if (options.currentSection) payload.currentSection = options.currentSection;
-  const { error } = await ui.auth.client.from("preach_flow_shared_views").upsert(
-    {
-      token: link.token,
-      user_id: ui.auth.user.id,
-      sermon_id: sermon.id,
-      kind,
-      payload,
-      revoked: false,
-      expires_at: link.expiresAt || null,
-      updated_at: new Date().toISOString(),
-    },
-    { onConflict: "token" },
-  );
-  if (error) {
-    showBanner(`Share update failed: ${error.message}`);
+  const now = new Date().toISOString();
+  try {
+    if (isCreate) {
+      const { error } = await ui.auth.client.from("preach_flow_shared_views").upsert(
+        {
+          token,
+          user_id: originUserId,
+          sermon_id: originSermonId,
+          kind,
+          payload,
+          revoked: false,
+          expires_at: link.expiresAt || null,
+          updated_at: now,
+        },
+        { onConflict: "token" },
+      );
+      if (error) {
+        if (/cannot be reactivated/i.test(error.message || "")) {
+          const currentSermon = state.sermons.find((item) => item.id === originSermonId);
+          const currentLink = currentSermon ? shareLink(currentSermon, kind) : null;
+          if (currentLink && currentLink.pendingToken === token) {
+            clearPendingShareToken(currentLink);
+            saveState();
+          }
+        }
+        if (!options.background) showBanner(`Share update failed: ${error.message || "server rejected the request"}`);
+        return false;
+      }
+    } else {
+      // Updates to an existing link must never reactivate a revoked token.
+      const query = ui.auth.client
+        .from("preach_flow_shared_views")
+        .update({
+          payload,
+          expires_at: link.expiresAt || null,
+          updated_at: now,
+        })
+        .eq("token", token)
+        .eq("user_id", originUserId)
+        .eq("revoked", false);
+      const result = typeof query.select === "function" ? await query.select("token") : await query;
+      if (result?.error) {
+        if (!options.background) showBanner(`Share update failed: ${result.error.message || "server rejected the request"}`);
+        return false;
+      }
+      if (Array.isArray(result?.data) && result.data.length === 0) {
+        if (!options.background) showBanner("This link is no longer active on the server. Create a new link instead.");
+        return false;
+      }
+    }
+  } catch {
+    if (!options.background) showBanner("Share update failed - check your connection and try again.");
     return false;
   }
-  link.updatedAt = new Date().toISOString();
-  link.dirty = false;
-  link.revoked = false;
+  if (ui.auth.user?.id !== originUserId) return false;
+  if (shareVersion(originSermonId, kind) !== expectedVersion) return false;
+  const currentSermon = state.sermons.find((item) => item.id === originSermonId);
+  if (!currentSermon) return false;
+  const currentLink = shareLink(currentSermon, kind);
+  if (!isCreate && (currentLink.revoked || currentLink.token !== token)) return false;
+  if (isCreate) {
+    currentLink.token = token;
+    currentLink.revoked = false;
+    if (options.createdAt) currentLink.createdAt = options.createdAt;
+    if (currentLink.pendingToken === token) clearPendingShareToken(currentLink);
+  }
+  currentLink.publishedSections = pushedSections;
+  if (kind === "preacher") {
+    currentLink.publishedPersonalConfirmed = Boolean(pushedSections.personal && currentLink.personalConfirmed === true);
+  }
+  currentLink.updatedAt = now;
+  currentLink.dirty = !shareSectionsEqual(def, shareSectionsSnapshot(def, currentLink), pushedSections);
   saveState();
   return true;
 }
 
 async function revokeSharedView(sermon, kind) {
   const link = shareLink(sermon, kind);
-  if (link.token && shareReady()) {
-    await ui.auth.client
+  if (kind === "production") clearFollowLiveTimer();
+  const isLive = Boolean(link.token && !link.revoked);
+  const pendingToken = getPendingShareToken(link, ui.auth.user?.id || "");
+  const token = isLive ? link.token : pendingToken;
+  if (!token) return { ok: true, message: "No live link to revoke." };
+  if (!shareReady()) {
+    return { ok: false, message: "Sign in to revoke this live link on the server. The existing link may still be active." };
+  }
+  const originUserId = ui.auth.user.id;
+  const originSermonId = sermon.id;
+  // Invalidate any pending or in-flight background updates for this link immediately.
+  bumpShareVersion(originSermonId, kind);
+  try {
+    const query = ui.auth.client
       .from("preach_flow_shared_views")
       .update({ revoked: true, updated_at: new Date().toISOString() })
-      .eq("token", link.token);
+      .eq("token", token)
+      .eq("user_id", originUserId);
+    const result = typeof query.select === "function" ? await query.select("token") : await query;
+    if (result?.error) {
+      return {
+        ok: false,
+        message: `Could not revoke link (${result.error.message || "database rejected the request"}). The link may still be active.`,
+      };
+    }
+    if (!Array.isArray(result?.data) || result.data.length === 0) {
+      return {
+        ok: false,
+        message: "Could not confirm revocation on the server. The link may still be active - sign in again or retry.",
+      };
+    }
+  } catch {
+    return {
+      ok: false,
+      message: "Network error while revoking link. The link may still be active - try again when connected.",
+    };
   }
-  link.revoked = true;
-  saveState();
+  if (ui.auth.user?.id !== originUserId) {
+    return { ok: false, message: "Account changed before revocation completed." };
+  }
+  const currentSermon = state.sermons.find((item) => item.id === originSermonId);
+  if (currentSermon) {
+    const currentLink = shareLink(currentSermon, kind);
+    if (currentLink.token === token || currentLink.pendingToken === token) {
+      currentLink.token = token;
+      currentLink.revoked = true;
+      if (currentLink.pendingToken === token) clearPendingShareToken(currentLink);
+      currentLink.publishedSections = null;
+      currentLink.publishedPersonalConfirmed = false;
+      currentLink.dirty = false;
+      currentLink.updatedAt = new Date().toISOString();
+      saveState();
+    }
+  }
+  return { ok: true, message: "Link revoked - it no longer resolves." };
 }
 
-// Local read-only preview of exactly what a link would show - works
-// offline and without an account.
-function openSharePreview(sermon, kind) {
-  const payload = buildSharePayload(sermon, kind);
-  const win = window.open("", "_blank");
-  if (!win) return;
-  const metaLine = [payload.header.passage, payload.header.series, payload.header.date].filter(Boolean).join(" · ");
-  // Match share.html exactly, so the preview shows what the link will show.
+function renderSharePreviewDocument(win, { title, kindBadge, payload, noteHtml, unavailableTitle, unavailableMessage }) {
+  if (!win || win.closed) return;
+  const header = payload?.header || {};
+  const blocks = Array.isArray(payload?.blocks) ? payload.blocks : [];
+  const metaLine = [header.passage, header.series, header.date].filter(Boolean).join(" · ");
+  const bodyHtml = unavailableMessage
+    ? `
+      <div class="paper">
+        <p class="kind">${escapeHtml(kindBadge)}</p>
+        <div class="err" data-preview-unavailable>
+          <h1>${escapeHtml(unavailableTitle || "Live published content unavailable")}</h1>
+          <p class="meta" style="margin-top:10px;">${escapeHtml(unavailableMessage)}</p>
+          <p class="note" style="margin-top:18px;">Local draft content is not shown here because it may differ from what is currently published.</p>
+        </div>
+      </div>`
+    : `
+      <div class="paper">
+        <p class="kind">${escapeHtml(kindBadge)}</p>
+        <h1>${escapeHtml(header.title || header.passage || "Sermon")}</h1>
+        ${metaLine ? `<p class="meta">${escapeHtml(metaLine)}</p>` : ""}
+        ${header.bigIdea ? `<p class="bigidea">${escapeHtml(header.bigIdea)}</p>` : ""}
+        ${blocks.map((block) => `<div class="section"><h2>${escapeHtml(block.label)}</h2>${formatGuideHtml(block.text)}</div>`).join("") || `<p class="note" style="margin-top:26px;">Nothing to show yet - draft the underlying resources first.</p>`}
+        ${noteHtml ? `<p class="note">${noteHtml}</p>` : ""}
+      </div>`;
+
+  win.document.open();
   win.document.write(`
-    <title>${escapeHtml(payload.label)} - preview</title>
+    <title>${escapeHtml(title)}</title>
     <style>
       :root { color-scheme: light dark; }
       * { box-sizing: border-box; }
@@ -9056,29 +9312,109 @@ function openSharePreview(sermon, kind) {
       .pf-guide-doc li { margin: 5px 0; }
       .pf-guide-doc strong { font-weight: 800; }
       .pf-guide-doc h3, .pf-guide-doc h4, .pf-guide-doc h5 { margin: 14px 0 6px; font-size: 15px; }
+      .err { padding: 18px 20px; border: 1px solid #e0e5eb; border-left: 3px solid #dc6a12; }
       .note { margin-top: 40px; font-size: 12.5px; color: #5e6c7a; }
+      .note a { color: #dc6a12; }
       @media (prefers-color-scheme: dark) {
         body { background: #16181c; color: #ece9e2; }
         .paper { background: #1e2228; border-color: #343b44; }
         .meta, .note { color: #9aa2ad; }
         .section + .section { border-top-color: #343b44; }
+        .err { border-color: #343b44; border-left-color: #ff953e; }
       }
       @media (max-width: 640px) { .paper { padding: 28px 22px 36px; border-radius: 14px; } }
     </style>
     <body>
       <div class="topbar"><img src="./assets/preach-flow-mark.svg?v=open-word-1" alt="" /><span>Preach<b>Flow</b></span></div>
-      <div class="wrap">
-        <div class="paper">
-          <p class="kind">${escapeHtml(payload.label)} · preview</p>
-          <h1>${escapeHtml(payload.header.title || payload.header.passage || "Sermon")}</h1>
-          ${metaLine ? `<p class="meta">${escapeHtml(metaLine)}</p>` : ""}
-          ${payload.header.bigIdea ? `<p class="bigidea">${escapeHtml(payload.header.bigIdea)}</p>` : ""}
-          ${payload.blocks.map((block) => `<div class="section"><h2>${escapeHtml(block.label)}</h2>${formatGuideHtml(block.text)}</div>`).join("") || `<p class="note" style="margin-top:26px;">Nothing to show yet - draft the underlying resources first.</p>`}
-          <p class="note">Read-only preview. The live link shows the same content.</p>
-        </div>
-      </div>
+      <div class="wrap">${bodyHtml}</div>
     </body>`);
   win.document.close();
+}
+
+// Local draft preview (works offline) OR live published preview retrieved from
+// the read-only sharing endpoint (`preach_flow_get_shared_view`).
+async function openSharePreview(sermon, kind, options = {}) {
+  const def = SHARE_KINDS.find((item) => item.key === kind);
+  const label = def?.label || "Shared link";
+  const win = window.open("", "_blank");
+  if (!win) return;
+
+  if (!options.usePublished) {
+    const payload = buildSharePayload(sermon, kind);
+    renderSharePreviewDocument(win, {
+      title: `${payload.label} - local draft preview`,
+      kindBadge: `${payload.label} · local draft preview`,
+      payload,
+      noteHtml:
+        "Local draft preview built from your current local sermon edits and selected sections. This preview does not load from the server and may differ from any currently published live link until you create or update the link.",
+    });
+    return;
+  }
+
+  const link = shareLink(sermon, kind);
+  const token = link.token;
+  if (!token || link.revoked) {
+    renderSharePreviewDocument(win, {
+      title: `${label} - live published link unavailable`,
+      kindBadge: `${label} · live published link`,
+      unavailableTitle: "Live published content unavailable",
+      unavailableMessage: "This live link is not active on the server (it is unshared or has been revoked).",
+    });
+    return;
+  }
+  if (!ui.auth.client || typeof ui.auth.client.rpc !== "function") {
+    renderSharePreviewDocument(win, {
+      title: `${label} - live published link unavailable`,
+      kindBadge: `${label} · live published link`,
+      unavailableTitle: "Live published content unavailable",
+      unavailableMessage: "Could not retrieve the live published content right now. Sign in and check your connection, or open the published link URL directly when online.",
+    });
+    return;
+  }
+
+  win.document.open();
+  win.document.write(`<title>${escapeHtml(label)} - loading live published link</title><body style="font-family:system-ui,sans-serif;padding:32px;">Loading live published link…</body>`);
+  win.document.close();
+
+  try {
+    const { data, error } = await ui.auth.client.rpc("preach_flow_get_shared_view", { share_token: token });
+    if (win.closed) return;
+    if (error) {
+      renderSharePreviewDocument(win, {
+        title: `${label} - live published link unavailable`,
+        kindBadge: `${label} · live published link`,
+        unavailableTitle: "Live published content unavailable",
+        unavailableMessage: `Could not retrieve the live published content from the server (${error.message || "request failed"}). Try again when connected.`,
+      });
+      return;
+    }
+    if (!data) {
+      renderSharePreviewDocument(win, {
+        title: `${label} - live published link unavailable`,
+        kindBadge: `${label} · live published link`,
+        unavailableTitle: "Live published content unavailable",
+        unavailableMessage: "This published link is currently unavailable on the server. It may have been revoked, expired, or never published.",
+      });
+      return;
+    }
+    const publishedLabel = data.label || label;
+    const updatedText = data.updatedAt ? ` · last updated ${escapeHtml(new Date(data.updatedAt).toLocaleString())}` : "";
+    const liveUrl = shareUrl({ token });
+    renderSharePreviewDocument(win, {
+      title: `${publishedLabel} - live published link`,
+      kindBadge: `${publishedLabel} · live published link`,
+      payload: data,
+      noteHtml: `Live published content retrieved from the server${updatedText}. <a href="${attr(liveUrl)}" rel="noopener noreferrer">Open live share URL</a>`,
+    });
+  } catch (error) {
+    if (win.closed) return;
+    renderSharePreviewDocument(win, {
+      title: `${label} - live published link unavailable`,
+      kindBadge: `${label} · live published link`,
+      unavailableTitle: "Live published content unavailable",
+      unavailableMessage: `Could not retrieve the live published content from the server (${error?.message || "network error"}). Try again when connected.`,
+    });
+  }
 }
 
 function renderSharingCenter(active) {
@@ -9147,14 +9483,55 @@ function renderSharingCenter(active) {
 
 function renderShareCard(active, def) {
   const link = shareLink(active, def.key);
-  const status = link.revoked ? "Revoked" : link.token ? "Public - anyone with the link" : "Unshared";
+  const busyOp = shareOp(active.id, def.key);
+  const isBusy = Boolean(busyOp);
+  const isLive = Boolean(link.token && !link.revoked);
+  const hasPendingCreate = Boolean(!isLive && getPendingShareToken(link, ui.auth.user?.id || ""));
+  const status = isLive
+    ? "Public - anyone with the link"
+    : hasPendingCreate
+      ? "Confirmation pending"
+      : link.revoked
+        ? "Revoked"
+        : "Unshared";
+  const preacherNotes = def.key === "preacher" ? sermonPersonalNotes(active, "manuscript") : [];
+  const selectedPersonal = def.key === "preacher" && shareSectionEnabled(def, link, "personal");
+  const publishedPersonal = def.key === "preacher" && sharePublishedSectionEnabled(def, link, "personal");
+  const showPublishedPersonalWarning = def.key === "preacher" && isLive && publishedPersonal;
+  const legacyPersonal = showPublishedPersonalWarning && link.publishedPersonalConfirmed !== true;
+  const pendingExcludePersonal = showPublishedPersonalWarning && !selectedPersonal;
   return `
     <div class="pf-share-card">
       <div class="pf-delivery-head">
         <strong>${escapeHtml(def.label)}</strong>
-        <span class="pf-lib-badge ${link.token && !link.revoked ? "done" : ""}">${status}</span>
+        <span class="pf-lib-badge ${isLive ? "done" : ""}">${status}</span>
       </div>
       <p class="pf-tool-card-desc" style="margin:4px 0 10px;">${escapeHtml(def.desc)}</p>
+      ${
+        showPublishedPersonalWarning
+          ? `<div class="flow-alert" data-preacher-legacy-warning style="margin:0 0 12px;">
+              <p style="margin:0 0 8px;">${
+                pendingExcludePersonal
+                  ? `<strong>Still published with personal notes:</strong> Your local selection excludes personal notes, but the live Preacher Link on the server still includes them until an update or revocation is confirmed.`
+                  : legacyPersonal
+                    ? `<strong>Heads up:</strong> This published Preacher Link is configured to include personal preaching notes from an earlier default. Existing links are not changed automatically - review what is shared, update without personal notes, or revoke it.`
+                    : `<strong>Personal notes enabled:</strong> This published Preacher Link currently includes personal preaching notes.`
+              }</p>
+              <div class="pf-delivery-actions" style="margin-top:0;">
+                <button class="pf-btn pf-btn-ghost" data-action="share-preview" data-kind="${attr(def.key)}" data-mode="published">Preview live link</button>
+                <button class="pf-btn" data-action="share-exclude-personal" data-kind="${attr(def.key)}" ${isBusy ? "disabled" : ""}>${busyOp === "update" ? "Updating…" : "Exclude personal notes & update"}</button>
+                <button class="pf-btn pf-btn-ghost pf-lib-delete" data-action="share-revoke" data-kind="${attr(def.key)}" ${isBusy ? "disabled" : ""}>${busyOp === "revoke" ? "Revoking…" : "Revoke"}</button>
+              </div>
+            </div>`
+          : ""
+      }
+      ${
+        hasPendingCreate
+          ? `<div class="flow-alert" data-share-pending-notice style="margin:0 0 12px;">
+              <p style="margin:0;"><strong>Link creation not yet confirmed:</strong> Retry below to finish confirming the same link without creating a duplicate, or revoke the pending link.</p>
+            </div>`
+          : ""
+      }
       <details class="pf-share-fold">
         <summary>What this link includes</summary>
         <div class="pf-share-sections">
@@ -9162,31 +9539,58 @@ function renderShareCard(active, def) {
             .map(
               ([key, label]) => `
                 <label class="pf-toggle-row" style="margin-top:0;">
-                  <input type="checkbox" data-action="share-section" data-kind="${attr(def.key)}" data-key="${attr(key)}" ${link.sections[key] !== false ? "checked" : ""} />
+                  <input type="checkbox" data-action="share-section" data-kind="${attr(def.key)}" data-key="${attr(key)}" ${shareSectionEnabled(def, link, key) ? "checked" : ""} ${isBusy ? "disabled" : ""} />
                   <span>${escapeHtml(label)}</span>
                 </label>
               `,
             )
             .join("")}
+          ${
+            def.key === "preacher"
+              ? `<div class="pf-privacy-preview" data-preacher-notes-preview>
+                  <p class="pf-helper" style="margin:0 0 6px;">${
+                    preacherNotes.length
+                      ? selectedPersonal
+                        ? isLive && !publishedPersonal
+                          ? `<strong>Selected for next update (${preacherNotes.length}):</strong> not live yet - click Update now to publish these personal notes.`
+                          : `<strong>Included in this Preacher Link (${preacherNotes.length}):</strong> anyone with this link will see these personal notes.`
+                        : publishedPersonal
+                          ? `<strong>Still live on server (${preacherNotes.length} personal ${preacherNotes.length === 1 ? "note" : "notes"}):</strong> excluded locally - confirm Update now or Revoke to remove them from the live link.`
+                          : `<strong>Excluded by default (${preacherNotes.length} personal ${preacherNotes.length === 1 ? "note" : "notes"}):</strong> check "Personal preaching notes" above to include them.`
+                      : "No personal note blocks in this manuscript."
+                  }</p>
+                  ${
+                    preacherNotes.length
+                      ? `<ul class="pf-privacy-preview-list">${preacherNotes.map((note) => `<li>${escapeHtml(note)}</li>`).join("")}</ul>`
+                      : ""
+                  }
+                </div>`
+              : ""
+          }
         </div>
       </details>
       <div class="pf-share-meta">
         <label class="pf-label" style="display:flex;align-items:center;gap:8px;">Expires
-          <input class="pf-input" type="date" style="width:auto;padding:6px 10px;" data-action="share-expires" data-kind="${attr(def.key)}" value="${attr((link.expiresAt || "").slice(0, 10))}" />
+          <input class="pf-input" type="date" style="width:auto;padding:6px 10px;" data-action="share-expires" data-kind="${attr(def.key)}" value="${attr((link.expiresAt || "").slice(0, 10))}" ${isBusy ? "disabled" : ""} />
         </label>
         ${link.updatedAt ? `<span class="pf-helper">Updated ${escapeHtml(formatTime(link.updatedAt))}${link.dirty ? " · changes not pushed yet" : ""}</span>` : ""}
       </div>
       <div class="pf-delivery-actions">
         ${
-          link.token && !link.revoked
+          isLive
             ? `
           <button class="pf-btn pf-btn-ghost" data-action="share-copy" data-kind="${attr(def.key)}">Copy link</button>
-          <button class="pf-btn pf-btn-ghost" data-action="share-update" data-kind="${attr(def.key)}">Update now</button>
-          <button class="pf-btn pf-btn-ghost" data-action="share-regenerate" data-kind="${attr(def.key)}">Regenerate</button>
-          <button class="pf-btn pf-btn-ghost pf-lib-delete" data-action="share-revoke" data-kind="${attr(def.key)}">Revoke</button>`
-            : `<button class="pf-btn pf-btn-primary" data-action="share-create" data-kind="${attr(def.key)}">Create link</button>`
+          <button class="pf-btn pf-btn-ghost" data-action="share-update" data-kind="${attr(def.key)}" ${isBusy ? "disabled" : ""}>${busyOp === "update" ? "Updating…" : "Update now"}</button>
+          <button class="pf-btn pf-btn-ghost" data-action="share-regenerate" data-kind="${attr(def.key)}" ${isBusy ? "disabled" : ""}>${busyOp === "regenerate" ? "Regenerating…" : "Regenerate"}</button>
+          <button class="pf-btn pf-btn-ghost pf-lib-delete" data-action="share-revoke" data-kind="${attr(def.key)}" ${isBusy ? "disabled" : ""}>${busyOp === "revoke" ? "Revoking…" : "Revoke"}</button>
+          <button class="pf-btn pf-btn-ghost" data-action="share-preview" data-kind="${attr(def.key)}" data-mode="published">Preview live link</button>`
+            : `<button class="pf-btn pf-btn-primary" data-action="share-create" data-kind="${attr(def.key)}" ${isBusy ? "disabled" : ""}>${busyOp === "create" ? "Creating…" : hasPendingCreate ? "Retry create link" : "Create link"}</button>${
+                hasPendingCreate
+                  ? `<button class="pf-btn pf-btn-ghost pf-lib-delete" data-action="share-revoke" data-kind="${attr(def.key)}" ${isBusy ? "disabled" : ""}>${busyOp === "revoke" ? "Revoking…" : "Revoke pending"}</button>`
+                  : ""
+              }`
         }
-        <button class="pf-btn pf-btn-ghost" data-action="share-preview" data-kind="${attr(def.key)}">Preview</button>
+        <button class="pf-btn pf-btn-ghost" data-action="share-preview" data-kind="${attr(def.key)}">Preview local draft</button>
       </div>
     </div>
   `;
@@ -9826,6 +10230,11 @@ async function reviewPreachingDiet() {
     ...profileSummaryLines(),
     ...lensSummaryLines(),
   ];
+  const originUserId = ui.auth.user?.id || null;
+  const originDietAt = state.dietReview?.at || "";
+  const originDietText = state.dietReview?.text || "";
+  const requestToken = genId();
+  draftRequestToken = requestToken;
   ui.drafting = "diet";
   render();
   try {
@@ -9838,13 +10247,21 @@ async function reviewPreachingDiet() {
           "Review this preaching diet as a wise pastoral mentor. Cover: strengths to keep; potential imbalances to notice; emphases that may be missing; two or three future series worth considering; one or two one-off sermon ideas; pastoral cautions; and genuine encouragement. Observe and consider - never score, rank, or grade. Be concise and concrete.",
       }),
     });
+    if (!response.ok) throw new Error("Diet review failed");
     const data = await response.json();
+    if ((ui.auth.user?.id || null) !== originUserId || draftRequestToken !== requestToken) return;
+    if ((state.dietReview?.at || "") !== originDietAt || (state.dietReview?.text || "") !== originDietText) return;
     state.dietReview = { text: data.text || "", at: new Date().toISOString() };
     saveState();
   } catch {
-    showBanner("Could not reach Sermon Guide.");
+    if ((ui.auth.user?.id || null) === originUserId && draftRequestToken === requestToken) {
+      showBanner("Could not reach Sermon Guide.");
+    }
   } finally {
-    ui.drafting = "";
+    if (draftRequestToken === requestToken) {
+      draftRequestToken = null;
+      ui.drafting = "";
+    }
     render();
   }
 }
@@ -10668,55 +11085,69 @@ function activeContext(active) {
 async function send(textArg, metaLabel) {
   const active = getActive();
   const text = (textArg ?? ui.composer).trim();
-  if (!text || ui.loading || !active) return;
+  if (!text || !active || isCoachLoading(active)) return;
   if (!requireOpenAIKey()) return;
 
+  const originUserId = ui.auth.user?.id || null;
+  const originSermonId = active.id;
   const phaseId = active.activePhase;
+  const requestToken = genId();
+  const turnId = genId();
   const base = [...active.thread];
   if (metaLabel) base.push({ role: "meta", content: metaLabel, phaseId });
-  const next = [...base, { role: "user", content: text, phaseId }];
-  updateActive({ thread: next });
+  const next = [...base, { role: "user", content: text, phaseId, turnId }];
+  const expectedLen = next.length;
+  const contextPayload = [activeContext(active), "", ...profileSummaryLines(), ...lensSummaryLines()].join("\n");
+  const messagesPayload = next
+    .filter((message) => message.role === "user" || message.role === "assistant")
+    .map((message) => ({ role: message.role, content: message.content }));
+
+  active.thread = next;
+  active.updatedAt = new Date().toISOString();
+  saveState();
   ui.composer = "";
   ui.showCoach = true;
-  ui.loading = true;
+  coachPending.set(originSermonId, requestToken);
   render();
+
+  const appendReplyToOrigin = (content) => {
+    if ((ui.auth.user?.id || null) !== originUserId) return;
+    if (coachPending.get(originSermonId) !== requestToken) return;
+    const target = state.sermons.find((item) => item.id === originSermonId);
+    if (!target) return;
+    if (target.thread.length !== expectedLen || target.thread[expectedLen - 1]?.turnId !== turnId) return;
+    target.thread = [
+      ...target.thread,
+      {
+        role: "assistant",
+        content,
+        phaseId,
+      },
+    ];
+    target.updatedAt = new Date().toISOString();
+    saveState();
+  };
 
   try {
     const response = await fetch("./api/coach", {
       method: "POST",
       headers: { "Content-Type": "application/json", ...openAIHeaders() },
       body: JSON.stringify({
-        context: [activeContext(getActive()), "", ...profileSummaryLines(), ...lensSummaryLines()].join("\n"),
-        messages: next
-          .filter((message) => message.role === "user" || message.role === "assistant")
-          .map((message) => ({ role: message.role, content: message.content })),
+        context: contextPayload,
+        messages: messagesPayload,
       }),
     });
+    if (!response.ok) throw new Error("Coach request failed");
     const data = await response.json();
-    updateActive({
-      thread: [
-        ...next,
-        {
-          role: "assistant",
-          content: data.text || "No response came back. Try again.",
-          phaseId,
-        },
-      ],
-    });
+    appendReplyToOrigin(data.text || "No response came back. Try again.");
   } catch {
-    updateActive({
-      thread: [
-        ...next,
-        {
-          role: "assistant",
-          content:
-            "I could not reach Sermon Guide. Check the deployment, then make sure your OpenAI API key is saved in this browser.",
-          phaseId,
-        },
-      ],
-    });
+    appendReplyToOrigin(
+      "I could not reach Sermon Guide. Check the deployment, then make sure your OpenAI API key is saved in this browser.",
+    );
   } finally {
-    ui.loading = false;
+    if (coachPending.get(originSermonId) === requestToken) {
+      coachPending.delete(originSermonId);
+    }
     render();
   }
 }
@@ -10800,7 +11231,7 @@ function pmSectionsHtml(sermon) {
   return html;
 }
 
-function exportMarkdown(sermon) {
+function exportMarkdown(sermon, { includePersonal = false } = {}) {
   const status = sermonStatus(sermon);
   const lines = [
     `# ${sermon.passage || "Untitled sermon"}${sermon.title ? ` - ${sermon.title}` : ""}`,
@@ -10825,7 +11256,9 @@ function exportMarkdown(sermon) {
 	    for (const phase of PHASES.filter((item) => item.block === BLOCKS.indexOf(block))) {
 	      const done = sermon.completed.includes(phase.id) ? "done" : "open";
 	      lines.push(`- [${done === "done" ? "x" : " "}] ${phase.name}`);
-	      const note = getPhaseFocusNotesText(sermon, phase).trim();
+	      const note = includePersonal
+	        ? getPhaseFocusNotesText(sermon, phase).trim()
+	        : guidePlainText(phaseNoteHtml(sermon, phase)).trim();
 	      if (note) {
 	        lines.push("");
 	        lines.push(note);
@@ -10855,7 +11288,7 @@ function downloadText(filename, text) {
   const link = document.createElement("a");
   link.href = url;
   link.download = filename;
-  document.body.append(link);
+  document.body.appendChild(link);
   link.click();
   link.remove();
   URL.revokeObjectURL(url);
@@ -10897,18 +11330,18 @@ function worksheetSectionsHtml(sermon) {
   return html;
 }
 
-function sermonSectionsHtml(sermon) {
+function sermonSectionsHtml(sermon, { includePersonal = false } = {}) {
   let html = worksheetSectionsHtml(sermon);
   html += pmSectionsHtml(sermon);
   for (const [blockIndex, block] of BLOCKS.entries()) {
     const phases = PHASES.filter((phase) => phase.block === blockIndex);
-    const withNotes = phases.filter((phase) => phaseNoteText(sermon, phase).trim());
+    const withNotes = phases.filter((phase) => richHtmlToText(phaseNoteHtmlForExport(sermon, phase, includePersonal)).trim());
     if (!withNotes.length) continue;
     html += `<h2>${escapeHtml(block.label)}</h2>`;
     for (const phase of withNotes) {
       const done = sermon.completed.includes(phase.id);
       html += `<h3>${done ? "✓ " : ""}${escapeHtml(phase.name)}</h3>`;
-      html += `<div class="note">${sanitizeRichHtml(phaseNoteHtml(sermon, phase))}</div>`;
+      html += `<div class="note">${phaseNoteHtmlForExport(sermon, phase, includePersonal)}</div>`;
     }
   }
   html += ministrySectionsHtml(sermon);
@@ -10916,7 +11349,7 @@ function sermonSectionsHtml(sermon) {
   return html;
 }
 
-function sermonDocHtml(sermon) {
+function sermonDocHtml(sermon, { includePersonal = false } = {}) {
   const status = sermonStatus(sermon);
   return `
     <section class="sermon">
@@ -10929,7 +11362,7 @@ function sermonDocHtml(sermon) {
         ${escapeHtml(sermon.format || "")} ·
         ${sermon.completed.length}/${PHASES.length} phases (${progressPct(sermon)}%) · ${escapeHtml(status.label)}
       </p>
-      ${sermonSectionsHtml(sermon)}
+      ${sermonSectionsHtml(sermon, { includePersonal })}
     </section>
   `;
 }
@@ -11680,26 +12113,31 @@ function googleDocTitle(sermon) {
 // One-time export: the manuscript becomes a new Google Doc (headings,
 // bold, and lists preserved) and opens in a new tab. No ongoing sync -
 // after export, the Doc is its own copy.
-async function exportManuscriptToGoogleDocs() {
-  const active = getActive();
+async function exportManuscriptToGoogleDocs({ includePersonal = false, sermonId = "" } = {}) {
+  const active = sermonId ? state.sermons.find((item) => item.id === sermonId) : getActive();
   if (!active || ui.google.loading) return;
   if (!ui.google.configured) {
     showBanner("Google Docs needs GOOGLE_CLIENT_ID configured on this deployment (see DEPLOY.md).");
     return;
   }
-  const manuscript = sanitizeRichHtml(phaseNoteHtml(active, manuscriptPhaseDef()));
+  const originUserId = ui.auth.user?.id || null;
+  const originSermonId = active.id;
+  const manuscript = phaseNoteHtmlForExport(active, manuscriptPhaseDef(), includePersonal);
   if (!richHtmlToText(manuscript).trim()) {
     showBanner("Write the manuscript first - there's nothing to send yet.");
     return;
   }
   const connected = await ensureGoogleToken();
   if (!connected) return;
+  if ((ui.auth.user?.id || null) !== originUserId) return;
+  const target = state.sermons.find((item) => item.id === originSermonId);
+  if (!target) return;
   ui.google.loading = true;
   render();
   try {
     const boundary = `pf${Date.now()}`;
-    const metadata = { name: googleDocTitle(active), mimeType: "application/vnd.google-apps.document" };
-    const html = `<html><head><meta charset="utf-8"></head><body><h1>${escapeHtml(active.passage || "Sermon")}${active.title ? ` - ${escapeHtml(active.title)}` : ""}</h1>${manuscript}</body></html>`;
+    const metadata = { name: googleDocTitle(target), mimeType: "application/vnd.google-apps.document" };
+    const html = `<html><head><meta charset="utf-8"></head><body><h1>${escapeHtml(target.passage || "Sermon")}${target.title ? ` - ${escapeHtml(target.title)}` : ""}</h1>${manuscript}</body></html>`;
     const body = `--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${JSON.stringify(metadata)}\r\n--${boundary}\r\nContent-Type: text/html; charset=UTF-8\r\n\r\n${html}\r\n--${boundary}--`;
     const response = await fetch("https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id,webViewLink", {
       method: "POST",
@@ -11711,11 +12149,14 @@ async function exportManuscriptToGoogleDocs() {
     });
     const data = await response.json().catch(() => ({}));
     if (!response.ok) throw new Error(data.error?.message || `Google returned ${response.status}`);
+    if ((ui.auth.user?.id || null) !== originUserId) return;
     const url = data.webViewLink || `https://docs.google.com/document/d/${data.id}/edit`;
     showBanner("Manuscript sent to Google Docs - opening it now.");
     window.open(url, "_blank", "noopener");
   } catch (error) {
-    showBanner(`Could not send to Google Docs (${error.message || "connection failed"}).`);
+    if ((ui.auth.user?.id || null) === originUserId) {
+      showBanner(`Could not send to Google Docs (${error.message || "connection failed"}).`);
+    }
   }
   ui.google.loading = false;
   render();
@@ -11945,8 +12386,230 @@ function closeNavMenus() {
   });
 }
 
+function renderExportConfirmModal() {
+  const modal = ui.exportConfirm;
+  if (!modal) return "";
+  const sermon = state.sermons.find((item) => item.id === modal.sermonId);
+  if (!sermon) return "";
+  const count = modal.notes.length;
+  return `
+    <div class="pf-overlay" data-action="export-confirm-cancel" data-overlay>
+      <div class="pf-modal" data-stop data-export-confirm style="max-width:520px;">
+        <div class="pf-modal-head">
+          <span class="pf-eyebrow pf-eyebrow-brand">Personal notes in export</span>
+          <h2 class="pf-modal-title">${escapeHtml(modal.label)}</h2>
+        </div>
+        <p style="font-size:15px;line-height:1.55;margin:6px 0 10px;">
+          This sermon contains <strong>${count} personal ${count === 1 ? "note" : "notes"}</strong>. Personal notes are <strong>excluded by default</strong> so private pastoral reminders stay off exported documents.
+        </p>
+        <div class="pf-privacy-preview">
+          <p class="pf-helper" style="margin:0 0 6px;"><strong>Preview of personal ${count === 1 ? "note" : "notes"}:</strong></p>
+          <ul class="pf-privacy-preview-list">
+            ${modal.notes.map((note) => `<li>${escapeHtml(note)}</li>`).join("")}
+          </ul>
+        </div>
+        <label class="pf-toggle-row" style="margin-top:12px;">
+          <input type="checkbox" data-action="export-include-personal" ${modal.includePersonal ? "checked" : ""} />
+          <span>Include these personal notes in this export</span>
+        </label>
+        <div class="pf-modal-actions" style="margin-top:16px;">
+          <button class="pf-btn" data-action="export-confirm-cancel">Cancel</button>
+          <button class="pf-btn pf-btn-primary" data-action="export-confirm-run">${modal.includePersonal ? "Export with personal notes" : "Export without personal notes"}</button>
+        </div>
+      </div>
+    </div>
+  `;
+}
+
+function performPersonalExport(action, sermon, includePersonal = false) {
+  if (!sermon) return;
+  const opts = { includePersonal: Boolean(includePersonal) };
+  if (action === "editor-export-pdf") {
+    exportPdf(`${sermon.passage || "Sermon"} manuscript`, manuscriptDocHtml(sermon, opts));
+  } else if (action === "editor-export-doc") {
+    exportDoc(`${sermon.passage || "Sermon"} manuscript`, manuscriptDocHtml(sermon, opts));
+  } else if (action === "editor-gdoc-export") {
+    exportManuscriptToGoogleDocs({ ...opts, sermonId: sermon.id });
+  } else if (action === "export-active") {
+    exportPdf(sermon.passage || "Sermon", sermonDocHtml(sermon, opts));
+  } else if (action === "export-active-doc") {
+    exportDoc(sermon.passage || "Sermon", sermonDocHtml(sermon, opts));
+  } else if (action === "export-active-md") {
+    downloadText(`${slug(sermon.passage)}.md`, exportMarkdown(sermon, opts));
+  } else if (action === "copy-active") {
+    copyText(exportMarkdown(sermon, opts));
+  }
+}
+
+function requestPersonalExport(action, sermon) {
+  if (!sermon) return;
+  const isManuscript = action === "editor-export-pdf" || action === "editor-export-doc" || action === "editor-gdoc-export";
+  if (action === "editor-export-pdf" || action === "editor-export-doc") {
+    if (!manuscriptWordCount(sermon)) {
+      showBanner("No manuscript to export yet.");
+      return;
+    }
+  }
+  if (action === "editor-gdoc-export") {
+    if (ui.google.loading) return;
+    if (!ui.google.configured) {
+      showBanner("Google Docs needs GOOGLE_CLIENT_ID configured on this deployment (see DEPLOY.md).");
+      return;
+    }
+    if (!richHtmlToText(sanitizeRichHtml(phaseNoteHtml(sermon, manuscriptPhaseDef()))).trim()) {
+      showBanner("Write the manuscript first - there's nothing to send yet.");
+      return;
+    }
+  }
+  const notes = sermonPersonalNotes(sermon, isManuscript ? "manuscript" : "sermon");
+  if (!notes.length) {
+    performPersonalExport(action, sermon, false);
+    return;
+  }
+  const labels = {
+    "editor-export-pdf": "Export manuscript PDF",
+    "editor-export-doc": "Export manuscript Word document",
+    "editor-gdoc-export": "Send manuscript to Google Docs",
+    "export-active": "Export sermon PDF",
+    "export-active-doc": "Export sermon Word document",
+    "export-active-md": "Export sermon Markdown",
+    "copy-active": "Copy sermon Markdown",
+  };
+  ui.exportConfirm = {
+    action,
+    sermonId: sermon.id,
+    label: labels[action] || "Export sermon",
+    notes,
+    includePersonal: false,
+  };
+  render();
+}
+
+function renderSharePersonalConfirmModal() {
+  const modal = ui.sharePersonalConfirm;
+  if (!modal) return "";
+  const sermon = state.sermons.find((item) => item.id === modal.sermonId);
+  if (!sermon) return "";
+  const notes = sermonPersonalNotes(sermon, "manuscript");
+  const actionLabel =
+    modal.action === "share-create"
+      ? "Create Preacher Link"
+      : modal.action === "share-regenerate"
+        ? "Regenerate Preacher Link"
+        : "Update Preacher Link";
+  return `
+    <div class="pf-overlay" data-action="share-personal-cancel" data-overlay>
+      <div class="pf-modal" data-stop data-share-personal-confirm style="max-width:540px;">
+        <div class="pf-modal-head">
+          <span class="pf-eyebrow pf-eyebrow-brand">Public Preacher Link · Personal notes</span>
+          <h2 class="pf-modal-title">${escapeHtml(actionLabel)}</h2>
+        </div>
+        <p style="font-size:15px;line-height:1.55;margin:6px 0 10px;">
+          This Preacher Link is set to include <strong>personal preaching notes</strong>. Anyone with the link URL can view what is published. Review these notes before continuing.
+        </p>
+        <div class="pf-privacy-preview">
+          <p class="pf-helper" style="margin:0 0 6px;"><strong>${
+            notes.length
+              ? `Personal ${notes.length === 1 ? "note" : "notes"} that will be published (${notes.length}):`
+              : "No personal note blocks are in this manuscript yet."
+          }</strong></p>
+          ${
+            notes.length
+              ? `<ul class="pf-privacy-preview-list">${notes.map((note) => `<li>${escapeHtml(note)}</li>`).join("")}</ul>`
+              : `<p class="pf-helper" style="margin:0;">If left enabled, personal notes you add later will be included on future updates.</p>`
+          }
+        </div>
+        <label class="pf-toggle-row" style="margin-top:12px;">
+          <input type="checkbox" data-action="share-personal-ack" ${modal.acknowledged ? "checked" : ""} />
+          <span>I have reviewed these personal notes and want to publish them on this public Preacher Link</span>
+        </label>
+        <div class="pf-modal-actions" style="margin-top:16px;flex-wrap:wrap;">
+          <button class="pf-btn pf-btn-ghost" data-action="share-personal-cancel">Cancel</button>
+          <button class="pf-btn" data-action="share-personal-without">Publish without personal notes</button>
+          <button class="pf-btn pf-btn-primary" data-action="share-personal-with" ${modal.acknowledged ? "" : "disabled"}>Publish with personal notes</button>
+        </div>
+      </div>
+    </div>
+  `;
+}
+
+function executeShareAction(action, sermon, kind) {
+  if (!sermon || !kind) return;
+  if (!shareReady() && action !== "share-revoke") {
+    showBanner("Sign in and sync this sermon to create live share links.");
+    return;
+  }
+  const key = shareKey(sermon.id, kind);
+  if (shareOps.has(key)) return;
+  const op =
+    action === "share-create"
+      ? "create"
+      : action === "share-regenerate"
+        ? "regenerate"
+        : action === "share-revoke"
+          ? "revoke"
+          : "update";
+  const opId = genId();
+  shareOps.set(key, { op, opId });
+  if (kind === "production") clearFollowLiveTimer();
+  render();
+
+  (async () => {
+    try {
+      const def = SHARE_KINDS.find((item) => item.key === kind);
+      const link = shareLink(sermon, kind);
+      if (action === "share-revoke") {
+        const result = await revokeSharedView(sermon, kind);
+        showBanner(result.message);
+        return;
+      }
+      if (action === "share-exclude-personal" && kind === "preacher") {
+        ensurePublishedSections(def, link);
+        link.sections.personal = false;
+        link.personalConfirmed = false;
+        link.dirty = Boolean(link.token && !link.revoked);
+        saveState();
+        const ok = await pushSharedView(sermon, kind, { create: false });
+        if (ok) {
+          showBanner("Preacher Link updated without personal notes.");
+        }
+        return;
+      }
+      if (action === "share-regenerate" && link.token && !link.revoked) {
+        const revoked = await revokeSharedView(sermon, kind);
+        if (!revoked.ok) {
+          showBanner(revoked.message);
+          return;
+        }
+      }
+      const isCreate = action === "share-create" || action === "share-regenerate" || !link.token || link.revoked;
+      let candidateToken = link.token;
+      let createdAt = "";
+      if (isCreate) {
+        const pending = ensurePendingShareToken(link, ui.auth.user?.id || "");
+        candidateToken = pending.token;
+        createdAt = pending.createdAt;
+      }
+      const ok = await pushSharedView(sermon, kind, {
+        create: isCreate,
+        token: candidateToken,
+        createdAt,
+      });
+      if (ok) {
+        copyText(shareUrl(shareLink(sermon, kind)));
+        showBanner("Link is live and copied to your clipboard.");
+      }
+    } finally {
+      if (shareOps.get(key)?.opId === opId) shareOps.delete(key);
+      render();
+    }
+  })();
+}
+
 function closeOverlays() {
   ui.confirmDeleteId = "";
+  ui.exportConfirm = null;
+  ui.sharePersonalConfirm = null;
   ui.showAuth = false;
   ui.showOpenAIKey = false;
   ui.showSwitcher = false;
@@ -12632,7 +13295,7 @@ document.addEventListener("click", (event) => {
     const active = getActive();
     if (!active) return;
     const editor = document.querySelector('[data-action="slides-editor"]');
-    const html = sanitizeRichHtml(editor ? editor.innerHTML : active.slidesDoc || generateSlidesDoc(active));
+    const html = stripPersonalNotesHtml(editor ? editor.innerHTML : active.slidesDoc || generateSlidesDoc(active));
     const name = `${active.passage || "Sermon"} slides`;
     if (action === "slides-export-pdf") exportPdf(name, `<h1>Slides - ${escapeHtml(active.passage || "Sermon")}</h1>${html}`);
     else exportDoc(name, `<h1>Slides - ${escapeHtml(active.passage || "Sermon")}</h1>${html}`);
@@ -12659,16 +13322,22 @@ document.addEventListener("click", (event) => {
     ui.confirmDeleteId = "";
     render();
   }
+  if (action === "export-confirm-cancel") {
+    ui.exportConfirm = null;
+    render();
+  }
+  if (action === "export-confirm-run") {
+    const modal = ui.exportConfirm;
+    ui.exportConfirm = null;
+    render();
+    if (modal) {
+      const sermon = state.sermons.find((item) => item.id === modal.sermonId);
+      if (sermon) performPersonalExport(modal.action, sermon, modal.includePersonal);
+    }
+  }
   if (action === "editor-export-pdf" || action === "editor-export-doc") {
     const active = getActive();
-    if (!active) return;
-    if (!manuscriptWordCount(active)) {
-      showBanner("No manuscript to export yet.");
-      return;
-    }
-    const name = `${active.passage || "Sermon"} manuscript`;
-    if (action === "editor-export-pdf") exportPdf(name, manuscriptDocHtml(active));
-    else exportDoc(name, manuscriptDocHtml(active));
+    if (active) requestPersonalExport(action, active);
   }
   if (action === "practice-toggle") {
     togglePracticeTimer();
@@ -12789,28 +13458,6 @@ document.addEventListener("click", (event) => {
   }
   if (action?.startsWith("report-")) return reportAction(target,action);
   if (action === "craft-review") return reviewCraft(target.closest("[data-craft]"));
-  if (action === "refine-menu") {
-    ui.refineMenu = !ui.refineMenu;
-    render();
-  }
-  if (action === "refine") {
-    ui.refineMenu = false;
-    closeToolMenus();
-    runRefine(target.dataset.kind);
-  }
-  if (action === "refine-dismiss") {
-    ui.refine = null;
-    render();
-  }
-  if (action === "refine-copy") {
-    if (ui.refine?.text) copyText(ui.refine.text);
-  }
-  if (action === "refine-insert-note") {
-    if (!ui.refine?.text) return;
-    insertIntoEditor(`<div class="pf-b pf-b-note"><p>${escapeHtml(ui.refine.text)}</p></div><p><br></p>`);
-    ui.refine = null;
-    render();
-  }
   if (action === "practice-font") {
     state.practiceFont = normalizeFontStep(state.practiceFont + Number(target.dataset.delta));
     saveState();
@@ -12858,21 +13505,9 @@ document.addEventListener("click", (event) => {
     saveState();
     render();
   }
-  if (action === "export-active") {
+  if (action === "export-active" || action === "export-active-md" || action === "export-active-doc" || action === "copy-active") {
     const active = getActive();
-    if (active) exportPdf(active.passage || "Sermon", sermonDocHtml(active));
-  }
-  if (action === "export-active-md") {
-    const active = getActive();
-    if (active) downloadText(`${slug(active.passage)}.md`, exportMarkdown(active));
-  }
-  if (action === "export-active-doc") {
-    const active = getActive();
-    if (active) exportDoc(active.passage || "Sermon", sermonDocHtml(active));
-  }
-  if (action === "copy-active") {
-    const active = getActive();
-    if (active) copyText(exportMarkdown(active));
+    if (active) requestPersonalExport(action, active);
   }
   if (action === "openai-key") {
     ui.showOpenAIKey = true;
@@ -12930,7 +13565,8 @@ document.addEventListener("click", (event) => {
     saveCloudState({ announce: true });
   }
   if (action === "editor-gdoc-export") {
-    exportManuscriptToGoogleDocs();
+    const active = getActive();
+    if (active) requestPersonalExport(action, active);
   }
   if (action === "pipeline-filter") {
     state.filter = target.dataset.filter;
@@ -13098,30 +13734,62 @@ document.addEventListener("click", (event) => {
       downloadText(`${slug(active.passage)}-${resource.key}.md`, `# ${heading}\n\n${text}\n`);
     }
   }
+  if (action === "share-personal-cancel") {
+    ui.sharePersonalConfirm = null;
+    render();
+  }
+  if (action === "share-personal-without" || action === "share-personal-with") {
+    const modal = ui.sharePersonalConfirm;
+    if (!modal) return;
+    if (action === "share-personal-with" && !modal.acknowledged) return;
+    const sermon = state.sermons.find((item) => item.id === modal.sermonId);
+    ui.sharePersonalConfirm = null;
+    if (!sermon) {
+      render();
+      return;
+    }
+    const def = SHARE_KINDS.find((item) => item.key === modal.kind);
+    const link = shareLink(sermon, modal.kind);
+    ensurePublishedSections(def, link);
+    if (action === "share-personal-without") {
+      link.sections.personal = false;
+      link.personalConfirmed = false;
+    } else {
+      link.sections.personal = true;
+      link.personalConfirmed = true;
+    }
+    const isLive = Boolean(link.token && !link.revoked);
+    link.dirty = isLive && (!link.publishedSections || !shareSectionsEqual(def, shareSectionsSnapshot(def, link), link.publishedSections));
+    saveState();
+    executeShareAction(modal.action, sermon, modal.kind);
+  }
   if (action === "share-create" || action === "share-update" || action === "share-regenerate") {
     const active = getActive();
     if (!active) return;
+    const kind = target.dataset.kind;
     if (!shareReady()) {
       showBanner("Sign in and sync this sermon to create live share links.");
       return;
     }
-    const link = shareLink(active, target.dataset.kind);
-    if (action === "share-regenerate" && link.token) {
-      revokeSharedView(active, target.dataset.kind);
-      link.token = "";
-    }
-    if (!link.token) {
-      link.token = shareToken();
-      link.createdAt = new Date().toISOString();
-      link.revoked = false;
-    }
-    pushSharedView(active, target.dataset.kind).then((ok) => {
-      if (ok) {
-        copyText(shareUrl(link));
-        showBanner("Link is live and copied to your clipboard.");
-      }
+    if (shareOp(active.id, kind)) return;
+    const def = SHARE_KINDS.find((item) => item.key === kind);
+    const link = shareLink(active, kind);
+    if (kind === "preacher" && shareSectionEnabled(def, link, "personal")) {
+      ui.sharePersonalConfirm = {
+        action,
+        sermonId: active.id,
+        kind,
+        acknowledged: false,
+      };
       render();
-    });
+      return;
+    }
+    executeShareAction(action, active, kind);
+  }
+  if (action === "share-exclude-personal") {
+    const active = getActive();
+    if (!active) return;
+    executeShareAction(action, active, target.dataset.kind);
   }
   if (action === "share-copy") {
     const active = getActive();
@@ -13132,14 +13800,11 @@ document.addEventListener("click", (event) => {
   if (action === "share-revoke") {
     const active = getActive();
     if (!active) return;
-    revokeSharedView(active, target.dataset.kind).then(() => {
-      showBanner("Link revoked - it no longer resolves.");
-      render();
-    });
+    executeShareAction(action, active, target.dataset.kind);
   }
   if (action === "share-preview") {
     const active = getActive();
-    if (active) openSharePreview(active, target.dataset.kind);
+    if (active) openSharePreview(active, target.dataset.kind, { usePublished: target.dataset.mode === "published" });
   }
   if (action === "ministry-copy") {
     const store = ministryStore(target.dataset.store, target.dataset.sermon);
@@ -13289,7 +13954,7 @@ document.addEventListener("input", (event) => {
   if (action === "coach-input") {
     ui.composer = target.value;
     const sendButton = document.querySelector("[data-action='send']");
-    if (sendButton) sendButton.disabled = ui.loading || !ui.composer.trim();
+    if (sendButton) sendButton.disabled = isCoachLoading(getActive()) || !ui.composer.trim();
   }
   if (action === "openai-key-input") {
     ui.openAIKeyInput = target.value;
@@ -13570,21 +14235,42 @@ document.addEventListener("change", (event) => {
     state.preachingProfile.rubric = { ...state.preachingProfile.rubric, [target.dataset.key]: target.checked };
     saveState();
   }
+  if (action === "export-include-personal" && ui.exportConfirm) {
+    ui.exportConfirm.includePersonal = target.checked;
+    render();
+  }
+  if (action === "share-personal-ack" && ui.sharePersonalConfirm) {
+    ui.sharePersonalConfirm.acknowledged = target.checked;
+    render();
+  }
   if (action === "share-section") {
     const active = getActive();
     if (!active) return;
-    const link = shareLink(active, target.dataset.kind);
+    const kind = target.dataset.kind;
+    if (shareOp(active.id, kind)) return;
+    const def = SHARE_KINDS.find((item) => item.key === kind);
+    const link = shareLink(active, kind);
+    ensurePublishedSections(def, link);
     link.sections[target.dataset.key] = target.checked;
-    link.dirty = Boolean(link.token);
+    if (kind === "preacher" && target.dataset.key === "personal") {
+      link.personalConfirmed = Boolean(target.checked);
+    }
+    if (kind === "production" && target.dataset.key === "live" && !target.checked) {
+      clearFollowLiveTimer();
+    }
+    const isLive = Boolean(link.token && !link.revoked);
+    link.dirty = isLive && (!link.publishedSections || !shareSectionsEqual(def, shareSectionsSnapshot(def, link), link.publishedSections));
     saveState();
     render();
   }
   if (action === "share-expires") {
     const active = getActive();
     if (!active) return;
-    const link = shareLink(active, target.dataset.kind);
+    const kind = target.dataset.kind;
+    if (shareOp(active.id, kind)) return;
+    const link = shareLink(active, kind);
     link.expiresAt = target.value ? `${target.value}T23:59:59Z` : "";
-    link.dirty = Boolean(link.token);
+    link.dirty = Boolean(link.token && !link.revoked);
     saveState();
   }
   if (action === "scripture-translation") {
@@ -13871,8 +14557,6 @@ function togglePracticeTimer() {
   render();
 }
 
-let followLiveTimer = null;
-
 function pulpitStep(delta) {
   const active = getActive();
   if (!active) return;
@@ -13891,9 +14575,25 @@ function pulpitStep(delta) {
   // Follow-live: if the production link opted in, quietly push the section.
   const production = active.shareLinks?.production;
   if (ui.pulpit.mode === "live" && production?.token && !production.revoked && production.sections?.live && shareReady()) {
-    clearTimeout(followLiveTimer);
+    const originUserId = ui.auth.user?.id || null;
+    const originSermonId = active.id;
+    const originToken = production.token;
+    const originVersion = shareVersion(originSermonId, "production");
+    const sectionTitle = sections[next]?.title || `Section ${next + 1}`;
+    clearFollowLiveTimer();
     followLiveTimer = setTimeout(() => {
-      pushSharedView(active, "production", { currentSection: sections[next]?.title || `Section ${next + 1}` });
+      followLiveTimer = null;
+      if ((ui.auth.user?.id || null) !== originUserId) return;
+      if (shareVersion(originSermonId, "production") !== originVersion) return;
+      if (shareOp(originSermonId, "production")) return;
+      const target = state.sermons.find((item) => item.id === originSermonId);
+      const liveLink = target?.shareLinks?.production;
+      if (!liveLink || liveLink.revoked || liveLink.token !== originToken || !liveLink.sections?.live) return;
+      pushSharedView(target, "production", {
+        background: true,
+        currentSection: sectionTitle,
+        expectedVersion: originVersion,
+      });
     }, 1500);
   }
   render();
