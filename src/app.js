@@ -3858,11 +3858,18 @@ const PULPIT_LINE_HEIGHTS = { compact: 1.55, comfortable: 1.75, spacious: 2.0 };
 // Split the manuscript into preachable sections at headings; fall back to
 // the outline, then to a single section.
 function pulpitSections(sermon) {
+  return pulpitContent(sermon).sections;
+}
+
+function pulpitContent(sermon) {
   const html = sanitizeRichHtml(phaseNoteHtml(sermon, manuscriptPhaseDef()));
   const template = document.createElement("template");
   template.innerHTML = html;
   const headings = [...template.content.children].filter(node => node.matches("h2, h3"));
-  if(sermon.hideOptional)trimOptional(template.content);
+  // textContent joins headings to the following paragraph without a space.
+  // Only check word boundaries on individual blocks in filterOptional.
+  const hasOptional = /IF TIME/i.test(template.content.textContent) &&
+    filterOptional(template.content, sermon.hideOptional);
   const raw = [];
   let current = { key: 0, title: "", nodes: [] };
   for (const node of [...template.content.childNodes]) {
@@ -3886,10 +3893,12 @@ function pulpitSections(sermon) {
       };
     })
     .filter((section) => section.title.trim() || richHtmlToText(section.html));
-  if(sections.length||(sermon.hideOptional&&richHtmlToText(html).trim()))return sections;
+  if (sections.length || (sermon.hideOptional && richHtmlToText(html).trim())) return { sections, hasOptional };
+  const optionalOutline = (sermon.outline || []).some(m => m.title.trim() &&
+    (optionalText(m.title) || (m.parts || []).some(part => optionalText(part.text))));
   const movements=(sermon.outline||[]).filter(m=>m.title.trim()&&(!sermon.hideOptional||!optionalText(m.title)));
   if (movements.length) {
-    return movements.map((movement) => ({
+    const outline = movements.map((movement) => ({
       key: sermon.outline.indexOf(movement),
       title: movement.title,
       html: [
@@ -3899,8 +3908,9 @@ function pulpitSections(sermon) {
           .map((part) => `<p><strong>${escapeHtml(OUTLINE_PART_KINDS.find(([key]) => key === part.kind)?.[1] || part.kind)}:</strong> ${escapeHtml(part.text)}</p>`),
       ].join(""),
     }));
+    return { sections: outline, hasOptional: optionalOutline };
   }
-  return [];
+  return { sections: [], hasOptional: optionalOutline };
 }
 
 function pulpitReady(sermon) {
@@ -3952,6 +3962,16 @@ function renderPulpitAids(aid) {
   return `<div class="pf-pulpit-aids" role="group" aria-label="Preaching aid">${[["text", "With notes"], ["cues", "Cues only"], ["none", "No notes"]].map(([key,label]) =>
     `<button class="pf-pulpit-btn" data-action="pulpit-aid" data-aid="${key}" aria-pressed="${key === aid}">${label}</button>`).join("")}</div>`;
 }
+function renderPulpitTheme() {
+  const theme = state.pulpitPrefs.theme;
+  return `<button class="pf-pulpit-btn" data-action="pulpit-theme" aria-label="Switch theme, currently ${theme}" title="Theme: ${theme}">${pulpitIcon("theme")}</button>`;
+}
+
+function pulpitTimerClass(active) {
+  if (ui.practice.seconds >= active.maximum * 60) return "limit";
+  return Number(active.length) && ui.practice.seconds >= active.length * 60 ? "over" : "";
+}
+
 function renderRecallPulpit(active, aid) {
   const cues = cueList(active);
   const index = Math.max(0, Math.min(ui.pulpit.cue || 0, cues.length - 1));
@@ -3961,12 +3981,12 @@ function renderRecallPulpit(active, aid) {
   return `<div class="pf-pulpit pf-recall theme-${attr(state.pulpitPrefs.theme)}" data-pulpit>
     <header class="pf-pulpit-bar"><button class="pf-pulpit-btn" data-action="pulpit-exit">${pulpitIcon("exit")}Exit</button>${renderPulpitAids(aid)}</header>
     <main class="pf-recall-body" data-scroll-keep="recall-${aid}-${index}">
-      <div class="pf-recall-timer" role="timer" data-practice-timer>${fmtClock(ui.practice.seconds)}</div>
+      <div class="pf-recall-timer ${pulpitTimerClass(active)}" role="timer" data-practice-timer>${fmtClock(ui.practice.seconds)}</div>
       <p>Target ${Number(active.length)||42} min · Limit ${active.maximum} min</p>
       <p class="flow-pace" data-flow-pace>${timeAdvice(active,ui.practice.seconds)}</p>
       ${ui.pulpit.weakOnly?"<p>Practicing weak cues</p>":""}
-      <button class="pf-pulpit-btn pf-pulpit-start" data-action="practice-toggle">${ui.practice.running ? "Pause timer" : ui.practice.seconds ? "Resume timer" : "Start timer"}</button>
-      <div class="pf-recall-controls">${timerActions()}
+      <button class="pf-pulpit-btn pf-pulpit-start ${ui.practice.running ? "" : "go"}" data-action="practice-toggle">${ui.practice.running ? "Pause timer" : ui.practice.seconds ? "Resume timer" : "Start timer"}</button>
+      <div class="pf-recall-controls">${timerActions()}${renderPulpitTheme()}
       ${memoryCues(active).some(c=>c.optional)?`<button class="pf-pulpit-btn" data-action="flow-optional">${active.hideOptional?"Show":"Hide"} IF TIME</button>`:""}</div>
       ${cue ? `<section aria-label="Memory cue">
         ${showCue ? `<small>Cue ${index + 1} of ${cues.length}</small><h2>${escapeHtml(cue.hint)}</h2>
@@ -3986,7 +4006,7 @@ function renderPulpitView(active) {
   if (!active) {
     return `<div class="pf-page pf-page-read pf-fade" style="padding-top:60px;">${renderNeedSermon("Pulpit View opens your current sermon - start one first.")}</div>`;
   }
-  const sections = pulpitSections(active);
+  const { sections, hasOptional } = pulpitContent(active);
   const aid = ui.pulpit.aid || (sections.length ? "text" : "none");
   if (aid !== "text") return renderRecallPulpit(active, aid);
   if (!sections.length) {
@@ -3996,7 +4016,7 @@ function renderPulpitView(active) {
           <div style="margin-top:14px;display:flex;gap:8px;justify-content:center;flex-wrap:wrap;">
             <button class="pf-btn pf-btn-primary" data-view="editor">Write the manuscript</button>
             <button class="pf-btn" data-action="pulpit-aid" data-aid="none">Use no notes</button>
-            ${active.hideOptional?`<button class="pf-btn" data-action="flow-optional">Show IF TIME</button>`:""}
+            ${active.hideOptional && hasOptional ? `<button class="pf-btn" data-action="flow-optional">Show IF TIME</button>` : ""}
             <button class="pf-btn" data-view="workspace">Back to the Workspace</button>
           </div>
         </div>
@@ -4010,7 +4030,6 @@ function renderPulpitView(active) {
   const next = sections[index + 1] || null;
   const target = Number(active.length) || 0;
   const words = manuscriptWordCount(active);
-  const over = target && ui.practice.seconds >= target * 60;
   const panel = ui.pulpit.panel;
   const timerLabel = ui.practice.running ? "Pause" : ui.practice.seconds ? "Resume" : "Start";
   const bodyStyle = `font-size:${pulpitFontPx()}px;line-height:${PULPIT_LINE_HEIGHTS[prefs.lineHeight]};`;
@@ -4024,19 +4043,20 @@ function renderPulpitView(active) {
         </div>
         <div class="pf-reader-aids">
           ${renderPulpitAids("text")}
-          <button class="pf-pulpit-btn pf-optional" data-action="flow-optional">${active.hideOptional ? "Show" : "Hide"} IF TIME</button>
+          ${hasOptional ? `<button class="pf-pulpit-btn pf-optional" data-action="flow-optional">${active.hideOptional ? "Show" : "Hide"} IF TIME</button>` : ""}
         </div>
         <div class="pf-pulpit-tools">
           <button class="pf-pulpit-btn" data-action="pulpit-font" data-delta="-1" ${prefs.fontStep <= -2 ? "disabled" : ""} aria-label="Smaller text">A−</button>
           <button class="pf-pulpit-btn" data-action="pulpit-font" data-delta="1" ${prefs.fontStep >= 3 ? "disabled" : ""} aria-label="Larger text">A+</button>
-          <button class="pf-pulpit-btn" data-action="pulpit-theme" aria-label="Switch theme, currently ${prefs.theme}" title="Theme: ${prefs.theme}">${pulpitIcon("theme")}</button>
+          ${renderPulpitTheme()}
           ${document.fullscreenEnabled ? `<button class="pf-pulpit-btn" data-action="pulpit-fullscreen" aria-label="Toggle fullscreen" title="Fullscreen">${pulpitIcon("fullscreen")}</button>` : ""}
           <button class="pf-pulpit-btn" data-action="pulpit-settings" aria-label="Display settings" title="Display settings" aria-expanded="${panel === "display"}">${pulpitIcon("settings")}</button>
         </div>
-        ${panel === "display" ? renderPulpitSettings(prefs) : ""}
       </header>
       ${prefs.showProgress ? `<div class="pf-pulpit-progress" aria-hidden="true"><i style="width:${Math.round(((index + 1) / sections.length) * 100)}%"></i></div>` : ""}
 
+      <div class="pf-pulpit-reading">
+      ${panel === "display" ? renderPulpitSettings(prefs) : ""}
       <main class="pf-pulpit-body" style="${bodyStyle}" data-pulpit-body>
         <div class="pf-pulpit-head">
           <span class="pf-pulpit-passage">${escapeHtml(active.passage)}</span>
@@ -4063,6 +4083,7 @@ function renderPulpitView(active) {
                 .join("")
         }
       </main>
+      </div>
 
       <span class="pf-pulpit-zone left" aria-hidden="true" data-action="pulpit-prev"></span>
       <span class="pf-pulpit-zone right" aria-hidden="true" data-action="pulpit-next"></span>
@@ -4076,7 +4097,7 @@ function renderPulpitView(active) {
         ${prefs.showTimer ? `
           <div class="pf-pulpit-timing">
             <button class="pf-pulpit-time" data-action="practice-toggle" data-key="clock" title="${timerLabel} timer (T)">
-              <span role="timer" class="pf-pulpit-timer ${over ? "over" : ""} ${ui.practice.seconds >= active.maximum * 60 ? "limit" : ""}" data-practice-timer>${fmtClock(ui.practice.seconds)}</span>
+              <span role="timer" class="pf-pulpit-timer ${pulpitTimerClass(active)}" data-practice-timer>${fmtClock(ui.practice.seconds)}</span>
               <span class="flow-pace" data-flow-pace>${timeAdvice(active,ui.practice.seconds)}</span>
             </button>
             <button class="pf-pulpit-btn pf-pulpit-start ${ui.practice.running ? "" : "go"}" data-action="practice-toggle" title="Shortcut: T">${timerLabel}</button>
@@ -5096,16 +5117,21 @@ function timerActions(){
   return `<button class="pf-pulpit-btn" data-action="flow-new-run">New run</button><button class="pf-pulpit-btn" data-action="flow-finish">Finish run</button>`;
 }
 function optionalText(t){return /^\s*(?:(?:Point \d+|Illustration|Application|Transition|Explanation):\s*)?\[?IF TIME\b\]?\s*[:\-–]?/i.test(t);}
-function trimOptional(root){
-  let skip=false;
-  for(const node of [...root.childNodes]){
-    if(/^H[23]$/.test(node.nodeName))skip=optionalText(node.textContent);
-    if(skip||(node.nodeType===3&&optionalText(node.textContent))){node.remove();continue;}
-    if(node.nodeType===1){
-      if(node.querySelector("p,div,li,h2,h3"))trimOptional(node);
-      else if(optionalText(node.textContent))node.remove();
+// Use the same rules to detect optional content and to omit it from the reader.
+function filterOptional(root, hide) {
+  let skipSection = false;
+  let found = false;
+  for (const node of [...root.childNodes]) {
+    if (/^H[23]$/.test(node.nodeName)) skipSection = optionalText(node.textContent);
+    if (!skipSection && node.nodeType === 1 && node.querySelector("p,div,li,h2,h3")) {
+      if (filterOptional(node, hide)) found = true;
+    } else if (skipSection || optionalText(node.textContent)) {
+      found = true;
+      if (hide) node.remove();
     }
+    if (found && !hide) return true;
   }
+  return found;
 }
 function captureKinds(){return ["Idea","Illustration","Quotation","Question","Application","Observation","Research","Preaching line","Statistic"];}
 function needsSource(entry){return ["Quotation","Statistic"].includes(entry.kind)&&(!entry.verified||!entry.source);}
@@ -5211,9 +5237,11 @@ function flowAction(action,btn,s){
       ui.pulpit.panel = "";
       ui.practice.seconds=0;ui.pulpit.startedAt="";ui.pulpit.section=0;ui.pulpit.cue=0;ui.pulpit.hint=false;stashClock();
       if(action==="flow-finish"){
-        state.view=s.imported?"editor":"workspace";
-        if(!s.imported){s.activePhase="delivery";s.guided=false;}
+        // Only default to Delivery when there was no sermon screen to return to.
+        if (!s.imported && !sermonReturn) { s.activePhase = "delivery"; s.guided = false; }
+        s.updatedAt = new Date().toISOString();
         showBanner(seconds?`Run saved · ${fmtClock(seconds)}`:"No elapsed time to save.");
+        return returnToSermon();
       }
       break;
     }
@@ -12737,13 +12765,21 @@ function closeOverlays() {
   ui.libImport.show = false;
 }
 
+// Dismiss in place. Some bar actions, including continuous scrolling and
+// fullscreen, never render. Others should render the manuscript only once.
+function dismissPulpitPanel() {
+  const toggle = app.querySelector('.pf-pulpit-bar [aria-expanded="true"]');
+  ui.pulpit.panel = "";
+  app.querySelector(".pf-pulpit-settings")?.remove();
+  app.querySelector(".pf-run-actions")?.classList.remove("open");
+  toggle?.setAttribute("aria-expanded", "false");
+  return toggle;
+}
+
 document.addEventListener("keydown", (event) => {
   if (event.key === "Escape") {
     if (ui.pulpit.panel) {
-      const toggle = ui.pulpit.panel === "display" ? "pulpit-settings" : "pulpit-run";
-      ui.pulpit.panel = "";
-      render();
-      app.querySelector(`[data-action="${toggle}"]`)?.focus({ preventScroll: true });
+      dismissPulpitPanel()?.focus({ preventScroll: true });
       return;
     }
     const menu = document.querySelector("[data-nav-menu].open");
@@ -12763,10 +12799,9 @@ document.addEventListener("keydown", (event) => {
 
 document.addEventListener("click", (event) => {
   if (ui.pulpit.panel && !event.target.closest('.pf-pulpit-settings, .pf-run-actions, [data-action="pulpit-settings"], [data-action="pulpit-run"]')) {
-    ui.pulpit.panel = "";
+    dismissPulpitPanel();
     // Tapping the reading surface dismisses a panel without changing sections.
-    if (!event.target.closest(".pf-pulpit-bar")) return render();
-    render();
+    if (!event.target.closest(".pf-pulpit-bar")) return;
   }
   // Any click outside the heading dropdown closes it.
   if (!event.target.closest(".pf-tool-menu-wrap")) closeToolMenus();
@@ -14753,8 +14788,6 @@ function recordPracticeRun() {
     lastAt: new Date().toISOString(),
     history: [...(practice.history || []), { seconds: ui.practice.seconds, at: new Date().toISOString() }].slice(-10),
   };
-  active.updatedAt = new Date().toISOString();
-  saveState();
 }
 
 setInterval(() => {
