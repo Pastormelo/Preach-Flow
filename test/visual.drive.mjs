@@ -637,6 +637,98 @@ check("Finish saves exactly one run and restores the original Editor position an
 await page.emulateMedia({ reducedMotion: "no-preference" });
 
 
+// Sunday coach uses a fixture. No remote auth, media or model requests.
+const sundayFixture = {
+  title: "Hope <img> | Pastor | 12.20.2026", published_at: "2026-12-20T14:09:00Z",
+  status: "ready", video_id: "v1dEo123456",
+  report: { skill: "Transitions", exercise: "Practice the bridge.", question: "What connects these ideas?",
+    strength: { seconds: 92, quote: "Read the passage", feedback: "You anchored the point." },
+    growth: { seconds: 4504, quote: "Moving on", feedback: "Name the connection." } }
+};
+let resolveLate;
+let recoveryHits = 0;
+const delayed = new Promise(resolve => { resolveLate = resolve; });
+await page.route("**/api/sunday", async route => {
+  const token = route.request().headers()["x-preachflow-auth"];
+  if (token === "pending") await delayed;
+  if (token === "recover" && ++recoveryHits === 1) return route.fulfill({status:503, json:{}});
+  await route.fulfill({ json: { reports: token === "other" ? [] : [sundayFixture,
+    {...sundayFixture, video_id:"earlier_123", title:"Earlier", published_at:"2026-12-13T14:09:00Z"}] } });
+});
+await page.evaluate(() => {
+  const {state, ui, render} = window.__pf;
+  state.view = "home";
+  state.sermons[0].date = "2026-12-20";
+  state.preachingProfile.onboarded = true;
+  state.sermons[0].title = "Hope <img>";
+  ui.auth.user = {id:"fixture", email:"fixture@example.invalid"};
+  ui.auth.accessToken = "fixture";
+  render();
+});
+const coach = page.locator(".sunday-coach");
+await coach.locator("summary").first().click({timeout:4000});
+check("Private feedback escapes titles and links to the matching sermon and recording",
+  await coach.locator("img").count() === 0 && await coach.locator("[data-sermon-card]").count() === 1 &&
+  await coach.locator("a").first().getAttribute("href") === "https://www.youtube.com/watch?v=v1dEo123456&t=92s");
+for (const width of [320,390,1024]) {
+  await page.setViewportSize({ width, height: 780 });
+  check("Sunday coach fits at " + width, await coach.evaluate(el => el.scrollWidth <= el.clientWidth && el.getBoundingClientRect().right <= innerWidth));
+}
+await page.evaluate(() => {
+  const {state,render} = window.__pf;
+  state.sermons[0].date = "2026-12-27";
+  state.sermons[0].guided = false;
+  state.sermons[0].imported = false;
+  state.view = "workspace"; render();
+});
+check("The next prep session offers the prior exercise", await page.locator("[data-sunday=prep]").textContent({timeout:3000}).then(t=>t.includes("Practice the bridge.")));
+await page.locator("[data-sunday=prep] summary").click({timeout:4000});
+for (const width of [320,390,1024,1440]) {
+  await page.setViewportSize({width,height:820});
+  check("Practice aligns with adjacent Prep sections at " + width, await page.locator("[data-sunday=prep]").evaluate(el => {
+    const padding = node => parseFloat(getComputedStyle(node).paddingLeft);
+    const box = el.querySelector("summary").getBoundingClientRect();
+    return padding(el) > 0 && padding(el) === padding(el.previousElementSibling) &&
+      box.left >= 12 && box.right <= innerWidth - 12 && el.scrollWidth <= el.clientWidth;
+  }));
+}
+await page.evaluate(() => window.__pf.render());
+check("Practice stays open on redraw", await page.locator("[data-sunday=prep] details[open]").count() === 1);
+await page.evaluate(() => { window.__pf.state.view="debrief"; window.__pf.render(); });
+check("Debrief header precedes and aligns with Sunday coach", await coach.evaluate(el => {
+  const head = el.parentElement.previousElementSibling;
+  return head?.matches(".pf-page-read > .pf-page-head") &&
+    Math.abs(head.querySelector("h1").getBoundingClientRect().left-el.getBoundingClientRect().left) < 1 &&
+    head.getBoundingClientRect().bottom <= el.getBoundingClientRect().top;
+}));
+for (const key of ["v1dEo123456","history","earlier_123"]) {
+  await page.locator('[data-sunday-key="' + key + '"] > summary').click({timeout:4000});
+}
+await page.evaluate(() => { window.__pf.state.theme="dark"; window.__pf.render(); });
+check("Debrief retains both reports and Earlier recordings on redraw", await coach.locator("details[open]").count() === 3);
+check("Hour timestamps keep the exact YouTube offset", await coach.locator("a").nth(1).evaluate(a =>
+  a.textContent.includes("1:15:04") && a.href.endsWith("t=4504s")));
+const offlineRead = page.waitForResponse(r => r.url().endsWith("/api/sunday") && r.status() === 503);
+await page.evaluate(() => { window.__pf.ui.auth.accessToken = "recover"; window.__pf.render(); });
+await (await offlineRead).finished();
+await page.evaluate(() => { window.__pf.state.view = "home"; window.__pf.render(); });
+await coach.waitFor({state:"visible",timeout:4000});
+check("Transient read failures retry on the next visit", recoveryHits === 2);
+const lateRequest = page.waitForRequest(r => r.url().endsWith("/api/sunday") && r.headers()["x-preachflow-auth"] === "pending");
+await page.evaluate(() => {
+  const {ui,state,render} = window.__pf;
+  state.view="debrief"; ui.auth.accessToken="pending"; render();
+});
+await lateRequest;
+await page.evaluate(() => {
+  const {ui,render} = window.__pf;
+  ui.auth.user={id:"other"}; ui.auth.accessToken="other"; render();
+});
+const lateResponse = page.waitForResponse(r => r.url().endsWith("/api/sunday") && r.request().headers()["x-preachflow-auth"] === "pending");
+resolveLate();
+await (await lateResponse).finished();
+check("A delayed report stays private after an account switch", await coach.count() === 0);
+
 // ---------- 7. the public pages carry the same language ----------
 // The marketing homepage, the philosophy page, and a share link all have
 // their own inline styles, so they are checked as their own pages.

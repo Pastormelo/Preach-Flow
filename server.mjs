@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url";
 const require = createRequire(import.meta.url);
 const { callEngine, engineConfig } = require("./api/_engine.js");
 const { reviewOptions } = require("./api/review.js");
+const sundayHandler = require("./api/sunday.js");
 const bibleHandler = require("./api/bible.js");
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = __dirname;
@@ -102,6 +103,13 @@ async function handleApi(req, res, pathname) {
       database: Boolean(process.env.SUPABASE_URL && process.env.SUPABASE_ANON_KEY),
     });
     return;
+  }
+
+  if (pathname === "/api/sunday") {
+    return sundayHandler(req, {
+      setHeader: (name, value) => res.setHeader(name, value),
+      status: code => ({ json: payload => sendJson(res, code, payload) }),
+    });
   }
 
   if (req.method === "GET" && pathname === "/api/bible") {
