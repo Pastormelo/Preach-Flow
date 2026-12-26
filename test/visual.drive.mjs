@@ -281,6 +281,117 @@ for (const selector of ['.pf-nav-btn[data-view="journal"]', '.pf-nav-btn[data-vi
   await page.locator(".sermon-return").click({ timeout: 3000 });
   check("Back to sermon from " + selector, await page.locator(".pf-doc-canvas").isVisible());
 }
+// A long sermon is still a single document. Moving between the tools and
+// the text should neither replace the selection nor send inserts to the end.
+{
+  const editor = page.locator(".pf-doc-canvas");
+  const menu = name => page.locator('[data-editor-menu="' + name + '"]');
+  const action = name => page.locator('[data-action="' + name + '"]').first();
+  await page.evaluate(() => {
+    const { state, render } = window.__pf;
+    const s = state.sermons[0];
+    s.title = "A longer sermon title that must leave room for the timer and controls";
+    s.notes.manuscript = "<h2>Opening</h2>" + "<p>Go back to the text and see how the sentence begins.</p>".repeat(550)
+      + '<div class="pf-b pf-b-illustration">An example.</div><div class="pf-b pf-b-application">A question.</div>';
+    render();
+  });
+  for (const theme of ["dark", "light"]) {
+    await page.evaluate(theme => {
+      window.__pf.state.theme = theme;
+      window.__pf.render();
+    }, theme);
+    const failures = await page.evaluate(CONTRAST_AUDIT);
+    check("The Editor distinguishes stories from applications in " + theme, !failures.length && await editor.evaluate(el =>
+      getComputedStyle(el.querySelector(".pf-b-illustration")).borderLeftStyle !==
+      getComputedStyle(el.querySelector(".pf-b-application")).borderLeftStyle), failures.join(" | "));
+  }
+  for (const [width,height] of [[320,568],[390,844],[568,320],[667,375],[768,1024],[834,1112],[1024,768],[1440,900]]) {
+    await page.setViewportSize({width,height});
+    const result = await page.evaluate(() => {
+      const range = document.createRange();
+      range.selectNodeContents(document.querySelector(".pf-doc-canvas h2"));
+      const firstLine = range.getBoundingClientRect().top;
+      const controls = [...document.querySelectorAll(".pf-topbar button,.sermon-bar button,.writing-tools button")];
+      const missed = controls.filter(button => {
+        const r = button.getBoundingClientRect();
+        return r.width && (r.width < 44 || r.height < 44 || r.left < -1 || r.right > innerWidth + 1 ||
+          !button.contains(document.elementFromPoint(r.x + r.width/2, r.y + r.height/2)));
+      });
+      return { firstLine, missed:missed.map(b=>b.title||b.innerText), height:document.querySelector(".writing-tools").offsetHeight,
+        overflow:document.documentElement.scrollWidth-innerWidth };
+    });
+    check("One row of writing tools, controls reachable and manuscript visible at " + width,
+      result.height <= 55 && result.firstLine < 230 && result.overflow <= 1 && !result.missed.length, JSON.stringify(result));
+    if (height <= 568) {
+      await menu("style").click();
+      const fits = await page.locator("#writing-style").evaluate(el => {
+        el.scrollTop = el.scrollHeight;
+        const r = el.getBoundingClientRect();
+        const last = [...el.querySelectorAll("button")].filter(b=>b.offsetWidth).at(-1);
+        return r.left >= 0 && r.right <= innerWidth && r.bottom <= innerHeight && last.getBoundingClientRect().bottom <= r.bottom + 1;
+      });
+      check("Last text style is reachable at " + width, fits);
+      await page.keyboard.press("Escape");
+    }
+  }
+  await page.setViewportSize({width:390,height:844});
+  await action("editor-nav").click();
+  check("App navigation remains available in the phone Editor", await page.locator('.pf-nav [data-view="journal"]').isVisible());
+  await page.keyboard.press("Escape");
+  const mark = () => editor.evaluate(el => {
+    const paragraph = el.children[48];
+    paragraph.scrollIntoView({block:"center"});
+    el.focus({preventScroll:true});
+    window.getSelection().setBaseAndExtent(paragraph.firstChild,0,paragraph.firstChild,7);
+    return window.scrollY;
+  });
+  for (const [shortcut, panel] of [["open-assessment","[data-report]"],["open-skill","[data-craft]"]]) {
+    const from = await mark();
+    await page.locator('.sermon-links [data-action="nav-menu"]').click();
+    await action(shortcut).click();
+    const ready = await page.locator(panel).evaluate(el => el.open && document.activeElement === el.querySelector("summary"));
+    await page.locator(".back-to-writing").click();
+    check(shortcut + " opens the existing panel and returns to the same selection", ready &&
+      await page.evaluate(y => scrollY === y && getSelection().toString() === "Go back", from));
+  }
+  const y = await mark();
+  await menu("style").click();
+  await menu("export").click();
+  check("Only one writing menu opens and the selection stays put",
+    await page.locator(".writing-tools [aria-expanded=true]").count() === 1 &&
+    await page.locator("#writing-export button:visible").count() === 4 &&
+    await page.evaluate(y=>window.getSelection().toString()==="Go back" && scrollY===y,y));
+  await page.keyboard.press("Escape");
+  await page.locator('.writing-tools [data-format="bold"]').click();
+  check("Bold affects the selected words only", await editor.evaluate(el => el.children[48].querySelector("b,strong")?.textContent === "Go back"));
+  await menu("bible").click();
+  await action("open-scripture").click();
+  await action("scripture-text").fill("Temporary verse");
+  await page.locator('button[data-action="scripture-close"]').click();
+  check("Cancel restores the selection inside formatted text", await page.evaluate(y =>
+    getSelection().toString()==="Go back" && scrollY===y && document.activeElement.matches(".pf-doc-canvas"),y));
+  await menu("bible").click();
+  await action("open-scripture").click();
+  await action("scripture-text").fill("Test passage for the manuscript.");
+  await action("scripture-insert").click();
+  await editor.waitFor();
+  await page.waitForFunction(() => document.activeElement?.matches(".pf-doc-canvas"));
+  const count = await page.locator("[data-editor-words]").innerText();
+  await page.keyboard.type("Continue here.");
+  check("Scripture and the next sentence stay by the selected paragraph", await editor.evaluate(el =>
+    el.children[49].matches(".pf-b-scripture") && el.children[50].textContent === "Continue here." &&
+    el.children[51].textContent.startsWith("Go back") && el.lastElementChild.textContent === "A question."));
+  const twoMoreWords = last => {
+    const asNumber = text => Number(text.replace(/\D/g, ""));
+    return asNumber(document.querySelector("[data-editor-words]").textContent) === asNumber(last) + 2;
+  };
+  const counted = await page.waitForFunction(twoMoreWords, count, {timeout:3000}).catch(() => false);
+  check("Live word count includes the last two typed words", Boolean(counted));
+  check("Writing retains the assessment and practice panels", await page.locator("[data-report], [data-craft]").count()===2);
+  await page.evaluate(()=>scrollTo(0,0));
+  await page.setViewportSize({width:834,height:1112});
+}
+
 await page.evaluate(() => {
   const { state, render } = window.__pf;
   state.sermons[0].title = "No Condemnation, Living by the Spirit and Walking in Freedom";
