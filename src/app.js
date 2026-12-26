@@ -1326,8 +1326,12 @@ function sanitizeRichHtml(value) {
 }
 
 function richHtmlToText(value) {
+  return textFromCleanHtml(sanitizeRichHtml(value));
+}
+
+function textFromCleanHtml(clean) {
   const template = document.createElement("template");
-  template.innerHTML = sanitizeRichHtml(value);
+  template.innerHTML = clean;
   for (const li of template.content.querySelectorAll("li")) {
     li.prepend("- ");
     li.append("\n");
@@ -1546,6 +1550,10 @@ function render() {
   document.documentElement.dataset.theme = state.theme;
   document.body.dataset.theme = state.theme;
   syncHistory();
+  if (changedPage) {
+    biblePlace = null;
+    ui.scripture.show = ui.reader.show = false;
+  }
   const focus = changedPage ? null : captureFocus();
   const keptScrolls = changedPage ? [] : [...document.querySelectorAll("[data-scroll-keep]")].map((el) => [el.getAttribute("data-scroll-keep"), el.scrollTop]);
   const restoreScrolls = () => {
@@ -1630,6 +1638,10 @@ function render() {
       stageOwners.set(newGuide, {profile:state.preachingProfile, user:ui.auth.user?.id});
     }
   }
+  if (biblePlace && !ui.scripture.show && !ui.reader.show) {
+    restoreWritingPlace(biblePlace);
+    biblePlace = null;
+  }
   applyPendingCaret();
   requestAnimationFrame(() => {
     const thread = document.querySelector("[data-thread]");
@@ -1657,12 +1669,18 @@ function applyPendingCaret() {
     const selection = window.getSelection();
     selection.removeAllRanges();
     selection.addRange(caret);
+    block.scrollIntoView({block:"nearest", behavior:"instant"});
   });
 }
 
 function captureFocus() {
   const element = document.activeElement;
   if (!element || !element.dataset?.action) return null;
+  if (element.dataset.action === "phase-editor") {
+    if (ui.reader.show || ui.scripture.show || pendingCaretBlock >= 0) return null;
+    const writing = writingPlace();
+    return writing ? { writing } : null;
+  }
   return {
     action: element.dataset.action,
     field:["private","study","title","option","index","key","aid","mode","delta"].map(k=>element.dataset[k]||"").join("|"),
@@ -1677,6 +1695,7 @@ function restoreFocus(focus) {
   if (!focus) return;
   requestAnimationFrame(() => {
     if (document.activeElement && document.activeElement !== document.body) return;
+    if (focus.writing) return restoreWritingPlace(focus.writing);
     let element = null;
     if (focus.noteKey) {
       element = [...document.querySelectorAll(`[data-action="${focus.action}"]`)].find(
@@ -1768,6 +1787,9 @@ function renderSermonStrip(active) {
   const primary = active.imported ? [] : [["workspace", "Prep"]];
   primary.push(["editor", "Editor"], ["pulpit", "Pulpit"]);
   const extra = active.imported ? [] : [["map", "Passage map"]];
+  if (state.view === "editor") {
+    extra.unshift([null, "Assess manuscript", "open-assessment"], [null, "Practice one skill", "open-skill"]);
+  }
   extra.push(["impact", "Ministry response"], ["sharing", "Share & deliver"]);
   const title = [active.title, active.date && fmtDate(active.date)].filter(Boolean).join(" · ");
   return `<div class="pf-sermon-strip sermon-bar">
@@ -1775,6 +1797,7 @@ function renderSermonStrip(active) {
       <strong>${escapeHtml(active.passage || "Untitled sermon")} ${NAV_CHEVRON}</strong>
       <span>${escapeHtml(title)}</span>
     </button>
+    ${state.view === "editor" ? renderEditorStats(active) : ""}
     <nav class="sermon-links" aria-label="Sermon sections">
       ${primary.map(([view,label]) => `<button data-view="${view}" ${state.view===view?'aria-current="page"':""}>${label}</button>`).join("")}
       ${renderNavGroup(["More",extra])}
@@ -1792,8 +1815,9 @@ function renderNavGroup([label, items]) {
       <span class="pf-nav-menu" data-nav-menu>
         ${items
           .map(
-            ([view, item]) =>
-              `<button class="pf-nav-menu-item ${state.view === view ? "active" : ""}" data-view="${view}">${item}</button>`,
+            ([view, item, action]) => action
+              ? `<button class="pf-nav-menu-item" data-action="${action}">${item}</button>`
+              : `<button class="pf-nav-menu-item ${state.view === view ? "active" : ""}" data-view="${view}">${item}</button>`,
           )
           .join("")}
       </span>
@@ -1816,7 +1840,8 @@ function renderTopbar(active) {
         <span class="pf-brand-mark">${BRAND_MARKS[state.preachingProfile.mark]||BRAND_MARKS[0]}</span>
         <span class="pf-brand-text">Preach <span>Flow</span></span>
       </button>
-      <nav class="pf-nav">
+      ${state.view === "editor" ? `<button class="editor-nav-toggle" data-action="editor-nav" aria-expanded="false" aria-controls="app-nav">Menu ${NAV_CHEVRON}</button>` : ""}
+      <nav class="pf-nav" id="app-nav">
         ${NAV_ITEMS.map(
           ([view, label]) =>
             `<button class="pf-nav-btn ${state.view === view ? "active" : ""}" data-view="${view}">${label}</button>`,
@@ -2903,7 +2928,13 @@ function manuscriptPhaseDef() {
   return PHASES.find((phase) => phase.id === "manuscript");
 }
 
+// Reuse the text already extracted during the last edit. A replacement
+// manuscript, including a change made in Prep, invalidates the count.
+const writingCounts = new WeakMap();
+
 function manuscriptWordCount(sermon) {
+  const cached = writingCounts.get(sermon);
+  if (cached && cached.html === sermon.notes.manuscript) return cached.words;
   const text = phaseNoteText(sermon, manuscriptPhaseDef());
   return text ? text.split(/\s+/).filter(Boolean).length : 0;
 }
@@ -3310,19 +3341,56 @@ function scripturePlainHtml(reference, translation, text) {
 // Block palette: structured, styled blocks inserted into the manuscript.
 // Points/subpoints are real headings so Pulpit View and slides see them.
 
-// Remember where the cursor was in the manuscript editor so modal-driven
-// inserts land in the right place.
-let savedEditorRange = null;
+// A Bible dialog rebuilds the page. DOM ranges no longer point into the
+// manuscript afterwards, so keep the path to each endpoint in this draft.
+let biblePlace = null;
 
-function saveEditorRange() {
+function writingPlace() {
+  const editor = app.querySelector('[data-action="phase-editor"]');
   const selection = window.getSelection();
-  if (!selection?.rangeCount) return;
+  if (!editor || !selection?.rangeCount) return null;
   const range = selection.getRangeAt(0);
-  const editor = range.startContainer.parentElement?.closest('[data-action="phase-editor"]');
-  savedEditorRange = editor ? range.cloneRange() : null;
+  if (!editor.contains(range.commonAncestorContainer)) return null;
+  function point(node, offset) {
+    const path = [];
+    while (node !== editor) {
+      path.unshift(Array.prototype.indexOf.call(node.parentNode.childNodes, node));
+      node = node.parentNode;
+    }
+    return { path, offset };
+  }
+  const sermon = getActive();
+  return {
+    sermon, user: ui.auth.user?.id, draft: sermon.notes.manuscript,
+    start: point(range.startContainer, range.startOffset),
+    end: point(range.endContainer, range.endOffset),
+  };
+}
+
+function sameDraft(place) {
+  return place.sermon === getActive() && place.user === ui.auth.user?.id &&
+    place.draft === place.sermon.notes.manuscript;
+}
+
+function restoreWritingPlace(place) {
+  const editor = app.querySelector('[data-action="phase-editor"]');
+  if (!editor || !sameDraft(place)) return;
+  function resolve({ path, offset }) {
+    const node = path.reduce((parent, index) => parent?.childNodes[index], editor);
+    return node && offset <= (node.length ?? node.childNodes.length) ? node : null;
+  }
+  const start = resolve(place.start);
+  const end = resolve(place.end);
+  if (!start || !end) return;
+  editor.focus({preventScroll:true});
+  window.getSelection().setBaseAndExtent(start, place.start.offset, end, place.end.offset);
 }
 
 function insertIntoEditor(html) {
+  if (biblePlace && !sameDraft(biblePlace)) {
+    showBanner("This draft changed. Choose a place in the manuscript and insert again.");
+    return false;
+  }
   const editor = document.querySelector('[data-action="phase-editor"]');
   if (!editor) {
     showBanner("Open the Sermon Editor first.");
@@ -3335,13 +3403,10 @@ function insertIntoEditor(html) {
   template.innerHTML = html;
   const fragment = template.content;
   const lastNode = fragment.lastChild;
-  let anchor = savedEditorRange && editor.contains(savedEditorRange.startContainer) ? savedEditorRange.startContainer : null;
-  while (anchor && anchor.parentNode && anchor.parentNode !== editor) anchor = anchor.parentNode;
-  if (anchor && anchor.parentNode === editor) {
-    anchor.after(fragment);
-  } else {
-    editor.appendChild(fragment);
-  }
+  const start = biblePlace?.start;
+  // A caret directly on the editor is already between blocks.
+  const index = start ? (start.path.length ? start.path[0] + 1 : start.offset) : editor.childNodes.length;
+  editor.insertBefore(fragment, editor.childNodes[index] || null);
   if (lastNode) {
     const selection = window.getSelection();
     const caret = document.createRange();
@@ -3356,9 +3421,10 @@ function insertIntoEditor(html) {
     // Survive the re-render that closes the modal behind this insert.
     pendingCaretBlock = [...editor.children].indexOf(landing || lastNode);
   }
-  savedEditorRange = null;
+  biblePlace = null;
   persistPhaseEditor(editor);
   updateEditorStats();
+  return true;
 }
 
 function renderScriptureModal() {
@@ -3766,39 +3832,65 @@ async function reviewCraft(panel) {
   }
 }
 
+function renderEditorStats(active) {
+  const words = manuscriptWordCount(active);
+  const target = Number(active.length) || 0;
+  return `<div class="pf-editor-statbar">
+    <span><b data-editor-words>${words.toLocaleString()}</b> words</span>
+    <span>≈ <b data-editor-est>${estPreachMinutes(words)}</b> min${target ? ` · ${target} min goal` : ""}</span>
+  </div>`;
+}
+
 function renderEditorPage(active) {
   if (!active) return renderNeedSermon("The Sermon Editor writes the manuscript of your current sermon - start one first.");
-  const words = manuscriptWordCount(active);
-  const est = estPreachMinutes(words);
-  const target = Number(active.length) || 0;
   return `
-    <div class="pf-page pf-page-wide pf-fade">
-      <div class="editor-tools">
-        <button class="pf-btn" data-action="reader-open" data-target="work" data-reference="${attr(active.passage || "")}">Bible</button>
-        <button class="pf-btn" data-action="editor-export-doc">Word</button>
-        <button class="pf-btn" data-action="editor-export-pdf">PDF</button>
-        <button class="pf-btn" data-action="editor-gdoc-export" ${ui.google.loading ? "disabled" : ""}>${ui.google.loading ? "Sending…" : "Google Docs"}</button>
-        <button class="pf-btn" data-action="open-slides">Slides</button>
-      </div>
-      <div class="pf-editor-statbar">
-        <span><b data-editor-words>${words.toLocaleString()}</b> words</span>
-        <span>≈ <b data-editor-est>${est}</b> min</span>
-        ${target ? `<span>target ${target} min</span>` : ""}
-
-      </div>
-      ${renderFormatToolbar({ full: true })}
+    <div class="pf-page pf-page-wide manuscript-page">
+      ${renderFormatToolbar(active)}
       <div
         class="pf-editor pf-doc-canvas"
         contenteditable="true"
         spellcheck="true"
         data-action="phase-editor"
         data-phase="manuscript"
-        aria-label="Sermon manuscript" data-placeholder="Start writing…"
+        role="textbox" aria-multiline="true" aria-label="Sermon manuscript" data-placeholder="Start writing…"
       >${sanitizeRichHtml(phaseNoteHtml(active, manuscriptPhaseDef()))}</div>
+      <button class="pf-btn pf-btn-ghost back-to-writing" hidden>↑ Back to writing</button>
       ${reportPanel(active)}
       ${craftPanel(active)}
     </div>
   `;
+}
+
+// Jump to the existing coaching panel without starting a review or rebuilding
+// the manuscript. The return point lives only as long as this Editor page.
+function openWritingPanel(action) {
+  const fromEditor = state.view === "editor";
+  if (!fromEditor) {
+    state.view = "editor";
+    closeOverlays();
+    render();
+  }
+  const panel = app.querySelector(action === "open-skill" ? "[data-craft]" : "[data-report]");
+  if (!panel) return;
+  const back = app.querySelector(".back-to-writing");
+  if (fromEditor) {
+    closeNavMenus();
+    if (back.hidden) {
+      const place = writingPlace();
+      const y = window.scrollY;
+      back.onclick = () => {
+        back.hidden = true;
+        if (place) restoreWritingPlace(place);
+        else app.querySelector(".pf-doc-canvas")?.focus({preventScroll:true});
+        window.scrollTo(0, y);
+      };
+    }
+    panel.before(back);
+    back.hidden = false;
+  }
+  panel.open = true;
+  panel.querySelector("summary").focus({preventScroll:true});
+  (fromEditor ? back : panel).scrollIntoView({block:"start"});
 }
 
 // Live word count / estimate in the editor's stat bar without re-rendering.
@@ -5818,56 +5910,52 @@ function renderChecklistCard(active, phase) {
   `;
 }
 
-// The rich-text toolbar, shared by the phase writer card and the full-page
-// Sermon Editor. `full` adds more heading levels and a font-size menu.
-function renderFormatToolbar(options = {}) {
-  const full = Boolean(options.full);
-  const headingItems = full
-    ? [
-        ["h2", "Title"],
-        ["h3", "Heading"],
-        ["h4", "Subheading"],
-        ["p", "Normal text"],
-      ]
-    : [
-        ["h3", "Heading"],
-        ["p", "Normal text"],
-      ];
-  const menuChevron = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>`;
+// Both writing surfaces edit the same manuscript. Menus only change the
+// toolbar DOM, so a formatting choice applies to the current selection.
+function writingMenu(id, label, content) {
+  return `<div class="pf-tool-menu-wrap">
+    <button class="pf-tool-pill" data-action="heading-menu" data-editor-menu="${id}" aria-expanded="false" aria-controls="writing-${id}">${label} ${NAV_CHEVRON}</button>
+    <div class="pf-tool-menu" id="writing-${id}" data-tool-menu>${content}</div>
+  </div>`;
+}
+
+function renderFormatToolbar(sermon = null) {
+  const item = (format, label) => `<button data-action="format-doc" data-format="${format}">${label}</button>`;
+  const styles = writingMenu("style", "Style", `
+    <div class="style-options">
+      ${item("p", "Normal text")}${sermon ? item("h2", "Title") : ""}
+      ${item("h3", "Heading")}${sermon ? item("h4", "Subheading") : ""}
+    </div>
+    ${sermon ? `<div class="style-options" role="group" aria-label="Text size">
+      ${item("size-2", "Small")}${item("size-3", "Normal size")}
+      ${item("size-4", "Large")}${item("size-5", "Extra large")}
+    </div>` : ""}
+    <div class="style-options format-compact">
+      ${item("underline", "Underline")}${item("quote", "Quote")}
+      ${item("ul", "Bulleted list")}${item("ol", "Numbered list")}
+    </div>`);
+  const bible = sermon ? writingMenu("bible", "Bible", `
+    <button data-action="reader-open" data-target="work" data-reference="${attr(sermon.passage || "")}">Read passage</button>
+    <button data-action="open-scripture">Insert Scripture</button>`) : "";
+  const exports = sermon ? writingMenu("export", "Export", `
+    <button data-action="editor-export-doc">Word</button>
+    <button data-action="editor-export-pdf">PDF</button>
+    <button data-action="editor-gdoc-export" ${ui.google.loading ? "disabled" : ""}>${ui.google.loading ? "Sending…" : "Google Docs"}</button>
+    <button data-action="open-slides">Slides</button>`) : "";
   return `
-    <div class="pf-toolbar" aria-label="Text formatting">
-      <span class="pf-tool-menu-wrap">
-        <button class="pf-tool-pill" data-action="heading-menu" title="Text style" aria-haspopup="true">Heading ${menuChevron}</button>
-        <span class="pf-tool-menu" data-tool-menu>
-          ${headingItems
-            .map(([format, label]) => `<button class="pf-tool-menu-item" data-action="format-doc" data-format="${format}">${label}</button>`)
-            .join("")}
-        </span>
+    <div class="pf-toolbar writing-tools" role="group" aria-label="Text formatting">
+      ${styles}
+      <button class="pf-tool-btn serif b" data-action="format-doc" data-format="bold" aria-label="Bold" title="Bold">B</button>
+      <button class="pf-tool-btn serif i" data-action="format-doc" data-format="italic" aria-label="Italic" title="Italic">I</button>
+      <span class="format-wide">
+      <button class="pf-tool-btn serif u" data-action="format-doc" data-format="underline" aria-label="Underline" title="Underline">U</button>
+      <span class="pf-tool-div" aria-hidden="true"></span>
+      <button class="pf-tool-btn" data-action="format-doc" data-format="ul" aria-label="Bulleted list" title="Bulleted list"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01"/></svg></button>
+      <button class="pf-tool-btn" data-action="format-doc" data-format="ol" aria-label="Numbered list" title="Numbered list"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10 6h11M10 12h11M10 18h11M4 6h1v4M4 10h2M6 18H4c0-1 2-2 2-3s-1-1.5-2-1"/></svg></button>
+      <span class="pf-tool-div" aria-hidden="true"></span>
+      <button class="pf-tool-quote" data-action="format-doc" data-format="quote" aria-label="Quote block" title="Quote block"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></svg>Quote</button>
       </span>
-      ${
-        full
-          ? `
-        <button class="pf-tool-pill" data-action="open-scripture" title="Insert a Bible passage">Scripture ＋</button>
-        <span class="pf-tool-menu-wrap">
-          <button class="pf-tool-pill" data-action="heading-menu" title="Font size" aria-haspopup="true">Size ${menuChevron}</button>
-          <span class="pf-tool-menu" data-tool-menu>
-            <button class="pf-tool-menu-item" data-action="format-doc" data-format="size-2">Small</button>
-            <button class="pf-tool-menu-item" data-action="format-doc" data-format="size-3">Normal</button>
-            <button class="pf-tool-menu-item" data-action="format-doc" data-format="size-4">Large</button>
-            <button class="pf-tool-menu-item" data-action="format-doc" data-format="size-5">Extra large</button>
-          </span>
-        </span>`
-          : ""
-      }
-      <span class="pf-tool-div"></span>
-      <button class="pf-tool-btn serif b" data-action="format-doc" data-format="bold" title="Bold">B</button>
-      <button class="pf-tool-btn serif i" data-action="format-doc" data-format="italic" title="Italic">I</button>
-      <button class="pf-tool-btn serif u" data-action="format-doc" data-format="underline" title="Underline">U</button>
-      <span class="pf-tool-div"></span>
-      <button class="pf-tool-btn" data-action="format-doc" data-format="ul" title="Bulleted list"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01"/></svg></button>
-      <button class="pf-tool-btn" data-action="format-doc" data-format="ol" title="Numbered list"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10 6h11M10 12h11M10 18h11M4 6h1v4M4 10h2M6 18H4c0-1 2-2 2-3s-1-1.5-2-1"/></svg></button>
-      <span class="pf-tool-div"></span>
-      <button class="pf-tool-quote" data-action="format-doc" data-format="quote" title="Quote block"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></svg>Quote</button>
+      ${bible}${exports}
     </div>
   `;
 }
@@ -5892,7 +5980,7 @@ function renderWriterCard(active, phase) {
         data-action="phase-editor"
         data-phase="manuscript"
         data-work-phase="${attr(phase.id)}"
-        aria-label="Sermon manuscript" data-placeholder="Start writing…"
+        role="textbox" aria-multiline="true" aria-label="Sermon manuscript" data-placeholder="Start writing…"
       >${sanitizeRichHtml(phaseNoteHtml(active, manuscriptPhaseDef()))}</div>
     </section>
   `;
@@ -12389,8 +12477,11 @@ function persistPhaseEditor(editor) {
     : getActive();
   if (!active || !editor.dataset.phase) return;
   const clean = sanitizeRichHtml(editor.innerHTML);
-  const text = richHtmlToText(clean);
+  const text = textFromCleanHtml(clean);
   active.notes[editor.dataset.phase] = text ? clean : "";
+  if (editor.dataset.phase === "manuscript") {
+    writingCounts.set(active, { html: active.notes.manuscript, words: text ? text.split(/\s+/).length : 0 });
+  }
   if (editor.dataset.workPhase) logWorkForPhase(active, editor.dataset.workPhase, text);
   active.updatedAt = new Date().toISOString();
   saveState();
@@ -12520,7 +12611,10 @@ async function checkServerStatus() {
 }
 
 function closeToolMenus() {
-  document.querySelectorAll("[data-tool-menu].open").forEach((menu) => menu.classList.remove("open"));
+  document.querySelectorAll("[data-tool-menu].open").forEach(menu => {
+    menu.classList.remove("open");
+    menu.previousElementSibling.setAttribute("aria-expanded", "false");
+  });
 }
 
 function closeNavMenus() {
@@ -12759,6 +12853,7 @@ function closeOverlays() {
   ui.showSwitcher = false;
   ui.showDetails = false;
   ui.showSlides = false;
+  ui.scripture.show = ui.reader.show = false;
   ui.showImport = false;
   ui.pm.paste = false;
   ui.pm.bridge = false;
@@ -12782,10 +12877,27 @@ document.addEventListener("keydown", (event) => {
       dismissPulpitPanel()?.focus({ preventScroll: true });
       return;
     }
+    const tool = document.querySelector("[data-tool-menu].open");
+    if (tool) {
+      if (tool.contains(document.activeElement)) tool.previousElementSibling.focus({ preventScroll: true });
+      closeToolMenus();
+      return;
+    }
     const menu = document.querySelector("[data-nav-menu].open");
     if (menu) {
       closeNavMenus();
       menu.previousElementSibling?.focus({preventScroll:true});
+      return;
+    }
+    const nav = app.querySelector('.editor-nav-toggle[aria-expanded="true"]');
+    if (nav) {
+      nav.setAttribute("aria-expanded", "false");
+      nav.focus({preventScroll:true});
+      return;
+    }
+    if (ui.scripture.show || ui.reader.show) {
+      ui.scripture.show = ui.reader.show = false;
+      render();
       return;
     }
   }
@@ -12803,8 +12915,10 @@ document.addEventListener("click", (event) => {
     // Tapping the reading surface dismisses a panel without changing sections.
     if (!event.target.closest(".pf-pulpit-bar")) return;
   }
-  // Any click outside the heading dropdown closes it.
-  if (!event.target.closest(".pf-tool-menu-wrap")) closeToolMenus();
+  if (!event.target.closest('[data-action="heading-menu"]')) closeToolMenus();
+  if (!event.target.closest(".editor-nav-toggle, .pf-topbar .pf-nav")) {
+    app.querySelector('.editor-nav-toggle[aria-expanded="true"]')?.setAttribute("aria-expanded", "false");
+  }
   if (!event.target.closest("[data-nav-group]")) closeNavMenus();
 
   // Backdrop click on a modal overlay closes it.
@@ -13254,6 +13368,7 @@ document.addEventListener("click", (event) => {
     });
   }
   if (action === "reader-open") {
+    biblePlace = writingPlace();
     openReader(target.dataset.reference || "", target.dataset.target || "");
   }
   if (action === "reader-close") {
@@ -13277,8 +13392,9 @@ document.addEventListener("click", (event) => {
       showBanner("Passage added to study notes.");
     }else{
       const html=scripturePlainHtml(ui.reader.reference,ui.reader.translation,readerVerseText());
-      if(document.querySelector('[data-action="phase-editor"]'))insertIntoEditor(html);
-      else{
+      if (document.querySelector('[data-action="phase-editor"]')) {
+        if (!insertIntoEditor(html)) { ui.reader.show = false; render(); return; }
+      } else {
         if(!confirm("Append this passage to the sermon document?"))return;
         appendWork(s,html);
       }
@@ -13396,10 +13512,21 @@ document.addEventListener("click", (event) => {
     ui.showCoach = false;
     render();
   }
+  if (action === "editor-nav") {
+    target.setAttribute("aria-expanded", String(target.getAttribute("aria-expanded") !== "true"));
+    return;
+  }
   if (action === "heading-menu") {
-    // Toggle the dropdown in place - no render(), so the editor selection survives.
-    const menu = target.parentElement?.querySelector("[data-tool-menu]");
-    if (menu) menu.classList.toggle("open");
+    const menu = target.nextElementSibling;
+    const opening = !menu.classList.contains("open");
+    closeToolMenus();
+    if (opening) {
+      target.setAttribute("aria-expanded", "true");
+      menu.classList.add("open");
+      const available = (window.visualViewport?.height || innerHeight) - menu.getBoundingClientRect().top - 8;
+      menu.style.maxHeight = `${Math.max(96, available)}px`;
+      if (event.detail === 0) menu.querySelector("button")?.focus({preventScroll:true});
+    }
     return;
   }
   if (action === "nav-menu") {
@@ -13563,7 +13690,7 @@ document.addEventListener("click", (event) => {
     render();
   }
   if (action === "open-scripture") {
-    saveEditorRange();
+    biblePlace = writingPlace();
     ui.scripture = { ...ui.scripture, show: true, error: "", loading: false };
     render();
   }
@@ -13579,7 +13706,7 @@ document.addEventListener("click", (event) => {
     if (!modal.text.trim()) return;
     const translation = state.bibleProvider.provider === "manual" ? (state.preachingProfile.translation || "-") : state.bibleProvider.translation;
     ui.scripture.show = false;
-    insertIntoEditor(
+    const inserted = insertIntoEditor(
       scriptureBlockHtml({
         reference: modal.ref.trim() || "Passage",
         translation,
@@ -13590,8 +13717,10 @@ document.addEventListener("click", (event) => {
         production: modal.production,
       }),
     );
-    ui.scripture.text = "";
-    ui.scripture.attribution = "";
+    if (inserted) {
+      ui.scripture.text = "";
+      ui.scripture.attribution = "";
+    }
     render();
   }
   if (action === "stage-retry") {
@@ -13606,18 +13735,7 @@ document.addEventListener("click", (event) => {
     return;
   }
   if (action === "stage-ask") return askStageGuide(target.closest(".stage-guide"));
-  if (action==="open-assessment") {
-    state.view="editor";
-    closeOverlays();
-    render();
-    const report=app.querySelector("[data-report]");
-    if (report) {
-      report.open=true;
-      report.querySelector("summary").focus({preventScroll:true});
-      report.scrollIntoView({block:"start"});
-    }
-    return;
-  }
+  if (action === "open-assessment" || action === "open-skill") return openWritingPanel(action);
   if (action?.startsWith("report-")) return reportAction(target,action);
   if (action === "craft-review") return reviewCraft(target.closest("[data-craft]"));
   if (action === "practice-font") {
@@ -14486,9 +14604,17 @@ document.addEventListener("change", (event) => {
   }
 });
 
+// Keep keyboard traversal and the manuscript selection independent.
+document.addEventListener("focusin", event => {
+  if (!event.target.closest(".writing-tools")) closeToolMenus();
+  if (!event.target.closest(".pf-topbar")) {
+    app.querySelector('.editor-nav-toggle[aria-expanded="true"]')?.setAttribute("aria-expanded", "false");
+  }
+});
+
 // Keep the contenteditable's selection when a toolbar button is pressed.
 document.addEventListener("mousedown", (event) => {
-  if (event.target.closest('[data-action="format-doc"], [data-action="heading-menu"], [data-action="refine"], [data-action="open-scripture"]')) {
+  if (event.target.closest('.writing-tools button, .sermon-links [data-action="nav-menu"], .sermon-links [data-action="open-assessment"], .sermon-links [data-action="open-skill"]')) {
     event.preventDefault();
   }
 });
