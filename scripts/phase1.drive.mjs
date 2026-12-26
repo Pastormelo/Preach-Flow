@@ -650,9 +650,12 @@ try {
 
   // 11. Prevent revoked links from being reactivated by pending or in-flight Follow Live / background updates
   await runCheck("11. Revoked production links cannot be reactivated by pending or in-flight Follow Live updates", async () => {
-    // 11c. Verify schema.sql includes server-side guard against reactivating revoked share links
+    // 11c. Verify schema.sql and dedicated migration include server-side guard against reactivating revoked share links
     const schemaSql = await readFile("supabase/schema.sql", "utf8");
     assert.match(schemaSql, /preach_flow_prevent_share_reactivation|before update on public\.preach_flow_shared_views/i, "schema.sql must enforce server-side non-reactivation of revoked links");
+    const migrationSql = await readFile("supabase/migrations/20261226_prevent_share_reactivation.sql", "utf8");
+    assert.match(migrationSql, /create trigger preach_flow_no_share_reactivation/i, "dedicated migration must define preach_flow_no_share_reactivation trigger");
+    assert.match(migrationSql, /drop trigger if exists preach_flow_no_share_reactivation/i, "dedicated migration must include rollback instructions");
 
     // 11a. Pending followLiveTimer must be cancelled when revoking the production link
     await page.evaluate(() => {
@@ -1041,6 +1044,431 @@ try {
     assert.deepEqual(await page.evaluate(() => window.__pf.__overlapOps), ["update"], "conflicting Revoke must be blocked while Update is pending");
     await page.evaluate(() => window.__pf.__releaseUpdate());
     await page.waitForFunction(() => !document.querySelector('[data-action="share-revoke"][data-kind="production"]')?.disabled);
+  });
+
+  // 14. Preserve accurate privacy warnings during failed updates and local toggles across reloads
+  await runCheck("14. Failed exclude-personal updates and local unchecks preserve live privacy warning across reloads", async () => {
+    await page.evaluate(() => {
+      window.__pf.ui.auth.user = { id: "user-A" };
+      window.__pf.__serverRows = {
+        "live-personal-tok": { token: "live-personal-tok", revoked: false, payload: { personalIncluded: true } },
+      };
+      window.__pf.__rejectUpdate = true;
+      window.__pf.__lastPushedPayload = null;
+      const installMockClient = () => {
+        window.__pf.ui.auth.client = {
+          from: (table) => ({
+            upsert: async (row) => ({ data: [row], error: null }),
+            update: (patch) => {
+              const filters = {};
+              const chain = {
+                eq: (col, val) => {
+                  filters[col] = val;
+                  return chain;
+                },
+                select: async () => {
+                  if (table === "preach_flow_shared_views") {
+                    if (window.__pf.__rejectUpdate) {
+                      return { data: null, error: { message: "simulated DB rejection" } };
+                    }
+                    const existing = window.__pf.__serverRows[filters.token];
+                    if (!existing) return { data: [], error: null };
+                    if ("revoked" in filters && existing.revoked !== filters.revoked) return { data: [], error: null };
+                    Object.assign(existing, patch);
+                    if (patch.payload) window.__pf.__lastPushedPayload = patch.payload;
+                    return { data: [{ token: existing.token }], error: null };
+                  }
+                  return { data: [{}], error: null };
+                },
+              };
+              return chain;
+            },
+          }),
+        };
+      };
+      installMockClient();
+      const sermonA = window.__pf.state.sermons.find((x) => x.passage === "Romans 8:1-4");
+      sermonA.shareLinks.preacher = {
+        token: "live-personal-tok",
+        createdAt: "2026-01-01T00:00:00Z",
+        updatedAt: "2026-01-01T00:00:00Z",
+        expiresAt: "",
+        revoked: false,
+        dirty: false,
+        sections: { notes: true, personal: true, timer: true },
+      };
+      window.__pf.state.activeId = sermonA.id;
+      window.__pf.state.view = "sharing";
+      localStorage.setItem("pulpitos:web:v1", JSON.stringify(window.__pf.state));
+      window.__pf.render();
+    });
+
+    const warning = page.locator("[data-preacher-legacy-warning]");
+    await warning.waitFor({ timeout: 2000 });
+
+    // 14a. Choose "Publish without personal notes" while DB rejects update -> warning MUST remain
+    await page.locator('[data-action="share-update"][data-kind="preacher"]').click();
+    const consentModal = page.locator("[data-share-personal-confirm]");
+    await consentModal.waitFor({ timeout: 2000 });
+    await consentModal.locator('[data-action="share-personal-without"]').click();
+    await page.waitForFunction(() => !document.querySelector('[data-action="share-update"][data-kind="preacher"]')?.disabled);
+    await page.waitForTimeout(100);
+
+    assert.equal(await warning.count(), 1, "privacy warning MUST remain visible after rejected Publish without personal notes");
+    const afterReject = await page.evaluate(() => {
+      const s = window.__pf.state.sermons.find((x) => x.passage === "Romans 8:1-4");
+      return {
+        localPersonal: s.shareLinks.preacher.sections.personal,
+        dirty: s.shareLinks.preacher.dirty,
+        serverStillPersonal: window.__pf.__serverRows["live-personal-tok"].payload.personalIncluded,
+      };
+    });
+    assert.equal(afterReject.localPersonal, false, "local selection should reflect user's choice to exclude personal notes");
+    assert.equal(afterReject.dirty, true, "link must remain dirty until server confirms exclusion");
+    assert.equal(afterReject.serverStillPersonal, true, "server link still has personal notes");
+
+    // Reload the page and verify warning AND local/published distinction persist across reloads
+    await page.reload({ waitUntil: "domcontentloaded" });
+    await page.waitForFunction(() => Boolean(window.__pf?.state?.sermons?.length));
+    await page.evaluate(() => {
+      window.__pf.ui.auth.user = { id: "user-A" };
+      window.__pf.__serverRows = {
+        "live-personal-tok": { token: "live-personal-tok", revoked: false, payload: { personalIncluded: true } },
+      };
+      window.__pf.__rejectUpdate = true;
+      window.__pf.__lastPushedPayload = null;
+      window.__pf.ui.auth.client = {
+        from: (table) => ({
+          upsert: async (row) => ({ data: [row], error: null }),
+          update: (patch) => {
+            const filters = {};
+            const chain = {
+              eq: (col, val) => {
+                filters[col] = val;
+                return chain;
+              },
+              select: async () => {
+                if (table === "preach_flow_shared_views") {
+                  if (window.__pf.__rejectUpdate) {
+                    return { data: null, error: { message: "simulated DB rejection" } };
+                  }
+                  const existing = window.__pf.__serverRows[filters.token];
+                  if (!existing) return { data: [], error: null };
+                  if ("revoked" in filters && existing.revoked !== filters.revoked) return { data: [], error: null };
+                  Object.assign(existing, patch);
+                  if (patch.payload) window.__pf.__lastPushedPayload = patch.payload;
+                  return { data: [{ token: existing.token }], error: null };
+                }
+                return { data: [{}], error: null };
+              },
+            };
+            return chain;
+          },
+        }),
+      };
+      const sermonA = window.__pf.state.sermons.find((x) => x.passage === "Romans 8:1-4");
+      window.__pf.state.activeId = sermonA.id;
+      window.__pf.state.view = "sharing";
+      window.__pf.render();
+    });
+
+    assert.equal(await warning.count(), 1, "privacy warning MUST persist across page reload while server still includes personal notes");
+    const preacherCard = page.locator(".pf-share-card").first();
+    await preacherCard.locator("summary").click();
+    const personalCheckbox = preacherCard.locator('input[data-action="share-section"][data-kind="preacher"][data-key="personal"]');
+    assert.equal(await personalCheckbox.isChecked(), false, "local unchecked selection must persist across reload");
+
+    // 14b. Failed Exclude personal notes & update and failed Revoke must also keep warning visible
+    await warning.locator('[data-action="share-exclude-personal"][data-kind="preacher"]').click();
+    await page.waitForFunction(() => !document.querySelector('[data-action="share-exclude-personal"][data-kind="preacher"]')?.disabled);
+    assert.equal(await warning.count(), 1, "privacy warning MUST remain visible after failed Exclude personal notes & update");
+
+    await warning.locator('[data-action="share-revoke"][data-kind="preacher"]').click();
+    await page.waitForFunction(() => !document.querySelector('[data-action="share-revoke"][data-kind="preacher"]')?.disabled);
+    assert.equal(await warning.count(), 1, "privacy warning MUST remain visible after failed Revoke");
+
+    // 14c. Once server confirms exclusion, warning clears and stays cleared after reload
+    await page.evaluate(() => {
+      window.__pf.__rejectUpdate = false;
+    });
+    await page.locator('[data-action="share-update"][data-kind="preacher"]').click();
+    await page.waitForFunction(() => Boolean(window.__pf.__lastPushedPayload));
+    await page.waitForTimeout(100);
+    assert.equal(await warning.count(), 0, "privacy warning should clear only after server confirms exclusion");
+    const pushedStr = await page.evaluate(() => JSON.stringify(window.__pf.__lastPushedPayload));
+    assert.ok(!pushedStr.includes(PRIVATE_NOTE), "confirmed update payload must exclude personal notes");
+
+    // Reload and confirm warning remains cleared
+    await page.reload({ waitUntil: "domcontentloaded" });
+    await page.waitForFunction(() => Boolean(window.__pf?.state?.sermons?.length));
+    await page.evaluate(() => {
+      window.__pf.ui.auth.user = { id: "user-A" };
+      const sermonA = window.__pf.state.sermons.find((x) => x.passage === "Romans 8:1-4");
+      window.__pf.state.activeId = sermonA.id;
+      window.__pf.state.view = "sharing";
+      window.__pf.render();
+    });
+    assert.equal(await warning.count(), 0, "privacy warning should remain cleared after reload once confirmed on server");
+
+    // 14d. Simply unchecking Personal preaching notes locally on a live link (without server update) must also keep warning visible across reload
+    await page.evaluate(() => {
+      const sermonA = window.__pf.state.sermons.find((x) => x.passage === "Romans 8:1-4");
+      sermonA.shareLinks.preacher = {
+        token: "live-personal-checkbox-tok",
+        createdAt: "2026-01-01T00:00:00Z",
+        updatedAt: "2026-01-01T00:00:00Z",
+        expiresAt: "",
+        revoked: false,
+        dirty: false,
+        sections: { notes: true, personal: true, timer: true },
+      };
+      localStorage.setItem("pulpitos:web:v1", JSON.stringify(window.__pf.state));
+      window.__pf.render();
+    });
+    await warning.waitFor({ timeout: 2000 });
+    await page.locator(".pf-share-card").first().locator("summary").click();
+    await page.locator('input[data-action="share-section"][data-kind="preacher"][data-key="personal"]').uncheck();
+    assert.equal(await warning.count(), 1, "unchecking local personal checkbox must NOT dismiss live privacy warning before server update");
+    await page.reload({ waitUntil: "domcontentloaded" });
+    await page.waitForFunction(() => Boolean(window.__pf?.state?.sermons?.length));
+    await page.evaluate(() => {
+      window.__pf.ui.auth.user = { id: "user-A" };
+      const sermonA = window.__pf.state.sermons.find((x) => x.passage === "Romans 8:1-4");
+      window.__pf.state.activeId = sermonA.id;
+      window.__pf.state.view = "sharing";
+      window.__pf.render();
+    });
+    assert.equal(await warning.count(), 1, "live privacy warning must persist across reload after local checkbox uncheck");
+  });
+
+  // 15. Idempotent link creation and regeneration prevent orphaned links on lost network responses and page reloads
+  await runCheck("15. Link creation and regeneration reuse pending tokens across lost responses and page reloads", async () => {
+    // Keep simulated server state in Node across page reloads
+    const serverTable = new Map();
+    let dropNextUpsertResponse = false;
+
+    await page.exposeFunction("__pfTestUpsert", (row) => {
+      const existing = serverTable.get(row.token);
+      if (existing && existing.revoked === true && row.revoked === false) {
+        return { error: { message: "Revoked share links cannot be reactivated; generate a new token instead." }, dropped: false };
+      }
+      serverTable.set(row.token, { ...row });
+      if (dropNextUpsertResponse) {
+        dropNextUpsertResponse = false;
+        return { error: null, dropped: true };
+      }
+      return { error: null, dropped: false };
+    });
+
+    await page.exposeFunction("__pfTestUpdate", (filters, patch) => {
+      const existing = serverTable.get(filters.token);
+      if (!existing) return { data: [], error: null };
+      if ("revoked" in filters && existing.revoked !== filters.revoked) return { data: [], error: null };
+      if (existing.revoked === true && patch.revoked === false) {
+        return { data: null, error: { message: "Revoked share links cannot be reactivated; generate a new token instead." } };
+      }
+      Object.assign(existing, patch);
+      return { data: [{ token: existing.token }], error: null };
+    });
+
+    const installHarnessClient = async () => {
+      await page.evaluate(() => {
+        window.__pf.ui.auth.user = { id: "user-A" };
+        window.__pf.ui.auth.client = {
+          from: (table) => ({
+            upsert: async (row) => {
+              if (table === "preach_flow_shared_views") {
+                const res = await window.__pfTestUpsert(row);
+                if (res.dropped) throw new Error("Simulated lost network response after server commit");
+                return { data: res.error ? null : [row], error: res.error };
+              }
+              return { data: [row], error: null };
+            },
+            update: (patch) => {
+              const filters = {};
+              const chain = {
+                eq: (col, val) => {
+                  filters[col] = val;
+                  return chain;
+                },
+                select: async () => {
+                  if (table === "preach_flow_shared_views") {
+                    return await window.__pfTestUpdate(filters, patch);
+                  }
+                  return { data: [{}], error: null };
+                },
+              };
+              return chain;
+            },
+          }),
+        };
+      });
+    };
+
+    // 15a. Create link -> server commits token -> response drops -> immediate retry reuses same token
+    await installHarnessClient();
+    await page.evaluate(() => {
+      const sermonA = window.__pf.state.sermons.find((x) => x.passage === "Romans 8:1-4");
+      sermonA.shareLinks.production = {
+        token: "",
+        createdAt: "",
+        updatedAt: "",
+        expiresAt: "",
+        revoked: false,
+        dirty: false,
+        sections: { bigidea: true, outline: true, slides: true, scripture: true, live: false },
+      };
+      window.__pf.state.activeId = sermonA.id;
+      window.__pf.state.view = "sharing";
+      localStorage.setItem("pulpitos:web:v1", JSON.stringify(window.__pf.state));
+      window.__pf.render();
+    });
+
+    dropNextUpsertResponse = true;
+    await page.locator('[data-action="share-create"][data-kind="production"]').click();
+    await page.waitForFunction(() => !document.querySelector('[data-action="share-create"][data-kind="production"]')?.disabled);
+    await page.waitForTimeout(80);
+
+    const prodTokensAfterDrop = [...serverTable.values()].filter((r) => r.kind === "production" && !r.revoked).map((r) => r.token);
+    assert.equal(prodTokensAfterDrop.length, 1, "server should have committed the first production token");
+
+    // Retry Create link (now response succeeds) -> MUST reuse the exact same token
+    await page.locator('[data-action="share-create"][data-kind="production"]').click();
+    await page.waitForFunction(() => {
+      const s = window.__pf.state.sermons.find((x) => x.passage === "Romans 8:1-4");
+      return Boolean(s.shareLinks.production.token);
+    });
+    const prodTokensAfterRetry = [...serverTable.values()].filter((r) => r.kind === "production" && !r.revoked).map((r) => r.token);
+    const localProdToken = await page.evaluate(() => {
+      const s = window.__pf.state.sermons.find((x) => x.passage === "Romans 8:1-4");
+      return s.shareLinks.production.token;
+    });
+    assert.deepEqual(prodTokensAfterRetry, prodTokensAfterDrop, "retry after lost response MUST reuse original token (no orphaned link)");
+    assert.equal(localProdToken, prodTokensAfterDrop[0], "local token must match the single active server token");
+
+    // 15b. Create link -> server commits token -> response drops -> PAGE RELOAD -> retry reuses same token
+    await page.evaluate(() => {
+      const sermonA = window.__pf.state.sermons.find((x) => x.passage === "Romans 8:1-4");
+      sermonA.shareLinks.group = {
+        token: "",
+        createdAt: "",
+        updatedAt: "",
+        expiresAt: "",
+        revoked: false,
+        dirty: false,
+        sections: { bigidea: true, guide: true, prayer: false },
+      };
+      localStorage.setItem("pulpitos:web:v1", JSON.stringify(window.__pf.state));
+      window.__pf.render();
+    });
+
+    dropNextUpsertResponse = true;
+    await page.locator('[data-action="share-create"][data-kind="group"]').click();
+    await page.waitForFunction(() => !document.querySelector('[data-action="share-create"][data-kind="group"]')?.disabled);
+    await page.waitForTimeout(80);
+    const groupTokensAfterDrop = [...serverTable.values()].filter((r) => r.kind === "group" && !r.revoked).map((r) => r.token);
+    assert.equal(groupTokensAfterDrop.length, 1, "server should have committed the first group token");
+
+    await page.reload({ waitUntil: "domcontentloaded" });
+    await page.waitForFunction(() => Boolean(window.__pf?.state?.sermons?.length));
+    await installHarnessClient();
+    await page.evaluate(() => {
+      const sermonA = window.__pf.state.sermons.find((x) => x.passage === "Romans 8:1-4");
+      window.__pf.state.activeId = sermonA.id;
+      window.__pf.state.view = "sharing";
+      window.__pf.render();
+    });
+
+    await page.locator('[data-action="share-create"][data-kind="group"]').click();
+    await page.waitForFunction(() => {
+      const s = window.__pf.state.sermons.find((x) => x.passage === "Romans 8:1-4");
+      return Boolean(s.shareLinks.group.token);
+    });
+    const groupTokensAfterReloadRetry = [...serverTable.values()].filter((r) => r.kind === "group" && !r.revoked).map((r) => r.token);
+    const localGroupToken = await page.evaluate(() => {
+      const s = window.__pf.state.sermons.find((x) => x.passage === "Romans 8:1-4");
+      return s.shareLinks.group.token;
+    });
+    assert.deepEqual(groupTokensAfterReloadRetry, groupTokensAfterDrop, "retry after page reload MUST reuse pending token (no orphaned link)");
+    assert.equal(localGroupToken, groupTokensAfterDrop[0], "local group token must match the single server token");
+
+    // 15c. Regenerate -> old token revoked, new token committed on server, response drops -> reload + retry reuses replacement token
+    serverTable.set("staff-old-tok", { token: "staff-old-tok", kind: "staff", revoked: false, payload: {} });
+    await page.evaluate(() => {
+      const sermonA = window.__pf.state.sermons.find((x) => x.passage === "Romans 8:1-4");
+      sermonA.shareLinks.staff = {
+        token: "staff-old-tok",
+        createdAt: "2026-01-01T00:00:00Z",
+        updatedAt: "2026-01-01T00:00:00Z",
+        expiresAt: "",
+        revoked: false,
+        dirty: false,
+        sections: { summary: true, emphasis: true, followup: true, prayer: true, nextsteps: true },
+      };
+      localStorage.setItem("pulpitos:web:v1", JSON.stringify(window.__pf.state));
+      window.__pf.render();
+    });
+
+    dropNextUpsertResponse = true;
+    await page.locator('[data-action="share-regenerate"][data-kind="staff"]').click();
+    await page.waitForFunction(() => !document.querySelector('[data-action="share-create"][data-kind="staff"]')?.disabled);
+    await page.waitForTimeout(100);
+
+    assert.equal(serverTable.get("staff-old-tok").revoked, true, "old staff token must be revoked on server");
+    const staffActiveAfterDrop = [...serverTable.values()].filter((r) => r.kind === "staff" && !r.revoked).map((r) => r.token);
+    assert.equal(staffActiveAfterDrop.length, 1, "server should have committed replacement staff token");
+    assert.notEqual(staffActiveAfterDrop[0], "staff-old-tok");
+
+    await page.reload({ waitUntil: "domcontentloaded" });
+    await page.waitForFunction(() => Boolean(window.__pf?.state?.sermons?.length));
+    await installHarnessClient();
+    await page.evaluate(() => {
+      const sermonA = window.__pf.state.sermons.find((x) => x.passage === "Romans 8:1-4");
+      window.__pf.state.activeId = sermonA.id;
+      window.__pf.state.view = "sharing";
+      window.__pf.render();
+    });
+
+    await page.locator('[data-action="share-create"][data-kind="staff"]').click();
+    await page.waitForFunction(() => {
+      const s = window.__pf.state.sermons.find((x) => x.passage === "Romans 8:1-4");
+      return Boolean(s.shareLinks.staff.token && !s.shareLinks.staff.revoked);
+    });
+    const staffActiveAfterRetry = [...serverTable.values()].filter((r) => r.kind === "staff" && !r.revoked).map((r) => r.token);
+    const localStaffToken = await page.evaluate(() => {
+      const s = window.__pf.state.sermons.find((x) => x.passage === "Romans 8:1-4");
+      return { token: s.shareLinks.staff.token, revoked: s.shareLinks.staff.revoked };
+    });
+    assert.deepEqual(staffActiveAfterRetry, staffActiveAfterDrop, "retrying regeneration after reload MUST reuse pending replacement token (no orphaned link)");
+    assert.equal(localStaffToken.token, staffActiveAfterDrop[0]);
+    assert.equal(localStaffToken.revoked, false);
+
+    // 15d. Pending token committed on server can also be explicitly revoked via Revoke pending
+    await page.evaluate(() => {
+      const sermonA = window.__pf.state.sermons.find((x) => x.passage === "Romans 8:1-4");
+      sermonA.shareLinks.pack = {
+        token: "",
+        createdAt: "",
+        updatedAt: "",
+        expiresAt: "",
+        revoked: false,
+        dirty: false,
+        sections: { personal: true, family: true, devotional: true, memory: true, nextsteps: true },
+      };
+      localStorage.setItem("pulpitos:web:v1", JSON.stringify(window.__pf.state));
+      window.__pf.render();
+    });
+    dropNextUpsertResponse = true;
+    await page.locator('[data-action="share-create"][data-kind="pack"]').click();
+    await page.waitForFunction(() => !document.querySelector('[data-action="share-create"][data-kind="pack"]')?.disabled);
+    const packPendingTok = [...serverTable.values()].find((r) => r.kind === "pack" && !r.revoked)?.token;
+    assert.ok(packPendingTok, "server should have committed pending pack token");
+    await page.locator('[data-action="share-revoke"][data-kind="pack"]').click();
+    await page.waitForFunction(() => {
+      const s = window.__pf.state.sermons.find((x) => x.passage === "Romans 8:1-4");
+      return s.shareLinks.pack.revoked === true && !s.shareLinks.pack.pendingToken;
+    });
+    assert.equal(serverTable.get(packPendingTok).revoked, true, "Revoke pending must revoke the committed server token");
   });
 
   assert.deepEqual(pageErrors, [], `Unexpected page errors: ${pageErrors.join("; ")}`);

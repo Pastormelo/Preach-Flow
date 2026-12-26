@@ -80,10 +80,12 @@ grant execute on function public.preach_flow_get_shared_view(text) to anon, auth
 create or replace function public.preach_flow_prevent_share_reactivation()
 returns trigger
 language plpgsql
+set search_path = public
 as $$
 begin
   if old.revoked = true and new.revoked = false then
-    raise exception 'Revoked share links cannot be reactivated; generate a new token instead.';
+    raise exception 'Revoked share links cannot be reactivated; generate a new token instead.'
+      using errcode = 'check_violation';
   end if;
   return new;
 end;
