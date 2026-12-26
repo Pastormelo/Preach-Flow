@@ -7915,7 +7915,7 @@ body {
 .pf-root [hidden] { display:none !important; }
 .pf-root .pf-page {padding-top:clamp(20px,3vw,38px)}
 .pf-page .pf-page-head {padding-bottom:18px; border-bottom:1px solid var(--pf-line)}
-.pf-page-head + * {margin-top:16px}
+.pf-page-head + *, .pf-page-head + [data-sunday][hidden] + * {margin-top:16px}
 .pf-root :is(.pf-h1,.flow-heading,.pf-modal-title,.pf-tool-card-title,.pf-lib-group-head) {
   text-transform:none;letter-spacing:-.028em;line-height:1.18;font-weight:700;text-wrap:balance;overflow-wrap:anywhere
 }
@@ -8292,7 +8292,7 @@ body {
 
 /* Private Sunday coaching stays separate from the manuscript and Pulpit. */
 [data-sunday][hidden] { display:none !important }
-[data-sunday="debrief"] { max-width:740px; margin:20px auto; padding-inline:18px }
+.sunday-history { margin-top:12px }
 .sunday-coach { margin:20px 0; padding:18px clamp(14px,3vw,26px); border:1px solid var(--pf-line); border-radius:14px; background:var(--pf-panel); line-height:1.6; overflow-wrap:anywhere }
 .sunday-coach h2 { margin:0; font:700 21px/1.4 var(--font-display) }
 .sunday-coach h3 { font:700 17px/1.45 var(--font-body); margin:19px 0 0 }

@@ -1526,6 +1526,7 @@ function returnToSermon() {
 }
 
 function render() {
+  rememberSundayCoach();
   const active = getActive();
   rememberPulpitPlace();
   bindPulpit(active);
@@ -1619,8 +1620,8 @@ function render() {
       ${overlays}
     </div>
   `;
-  restoreFocus(focus);
   mountSundayCoach();
+  restoreFocus(focus);
   restoreScrolls();
   if (writingReturn) {
     for (const selector of openWritingPanels) app.querySelector(selector).open = true;
@@ -2653,6 +2654,19 @@ function renderProfilePrivacyTab() {
 // Keep recorded feedback out of synced drafts, exports, browser storage and shared views.
 let sundaySession = null;
 
+function rememberSundayCoach() {
+  if (!sundaySession) return;
+  if (sundaySession.id !== ui.auth.user?.id || sundaySession.token !== ui.auth.accessToken) {
+    sundaySession = null;
+    return;
+  }
+  const host = app.querySelector("[data-sunday]:not([hidden])");
+  if (!host) return;
+  sundaySession.open[host.dataset.sunday] = new Set(
+    Array.from(host.querySelectorAll("details[open][data-sunday-key]"), d => d.dataset.sundayKey)
+  );
+}
+
 function sundayDay(row) {
   return new Date(row.published_at).toLocaleDateString("en-CA", {
     timeZone: "America/New_York", year: "numeric", month: "2-digit", day: "2-digit"
@@ -2676,12 +2690,12 @@ function sundayCard(row) {
   }
   const r = row.report;
   function moment(label, m) {
-    const at = Math.floor(m.seconds / 60) + ":" + String(m.seconds % 60).padStart(2, "0");
+    const at = fmtClock(m.seconds);
     const href = "https://www.youtube.com/watch?v=" + encodeURIComponent(row.video_id) + "&amp;t=" + Number(m.seconds) + "s";
     return '<h3>' + label + '</h3><a target="_blank" rel="noopener noreferrer" href="' + href +
       '">▶ ' + at + ' · “' + escapeHtml(m.quote) + '”</a><p>' + escapeHtml(m.feedback) + '</p>';
   }
-  return '<details class="sunday-card"><summary>' + heading + '</summary>' +
+  return '<details class="sunday-card" data-sunday-key="' + attr(row.video_id) + '"><summary>' + heading + '</summary>' +
     '<small>AI feedback from YouTube. Replay each moment to check the wording and timing.</small>' +
     moment("What worked", r.strength) + moment("Where to grow", r.growth) +
     '<div class="sunday-practice"><strong>Practice · ' + escapeHtml(r.skill) + '</strong><p>' +
@@ -2691,31 +2705,46 @@ function sundayCard(row) {
 function mountSundayCoach() {
   const id = ui.auth.user?.id;
   const token = ui.auth.accessToken;
-  if (sundaySession && (sundaySession.id !== id || sundaySession.token !== token)) sundaySession = null;
   const host = app.querySelector("[data-sunday]");
   if (!host || !id || !token || !navigator.onLine) return;
   if (!sundaySession || Date.now() >= sundaySession.expires) {
-    const reports = fetch("/api/sunday", { cache: "no-store", headers: { "x-preachflow-auth": token } })
-      .then(r => r.ok ? r.json() : null).then(data => data?.reports || []).catch(() => []);
-    sundaySession = { id, token, expires: Date.now() + 180000, reports };
+    const next = { id, token, open: sundaySession?.open || {}, expires: Date.now() + 180000 };
+    sundaySession = next;
+    next.reports = fetch("/api/sunday", { cache: "no-store", headers: { "x-preachflow-auth": token } })
+      .then(async r => {
+        if (!r.ok) throw new Error("Sunday reports unavailable");
+        const { reports } = await r.json();
+        if (!Array.isArray(reports)) throw new Error("Invalid Sunday reports");
+        next.rows = reports;
+        return reports;
+      }).catch(() => {
+        // Retry on the next visit without clearing a newer account's session.
+        if (sundaySession === next) sundaySession = null;
+        return [];
+      });
   }
   const session = sundaySession;
-  session.reports.then(rows => {
+  function display(rows) {
     if (session !== sundaySession || ui.auth.user?.id !== id || ui.auth.accessToken !== token ||
         !host.isConnected || !rows.length) return;
     const last = rows.find(row => row.status === "ready" && row.report);
     if (host.dataset.sunday === "prep") {
       if (!last || !getActive()?.date || getActive().date <= sundayDay(last)) return;
-      host.innerHTML = '<details class="flow-fold"><summary>Practice · ' + escapeHtml(last.report.skill) +
-        '</summary><p>' + escapeHtml(last.report.exercise) + '</p></details>';
+      host.innerHTML = '<details class="flow-fold" data-sunday-key="' + attr(last.video_id) +
+        '"><summary>Practice · ' + escapeHtml(last.report.skill) +
+        '</summary><p class="flow-text">' + escapeHtml(last.report.exercise) + '</p></details>';
     } else {
-      const older = rows.length > 1 ? '<details class="sunday-history"><summary>Earlier recordings</summary>' +
+      const older = rows.length > 1 ? '<details class="sunday-history" data-sunday-key="history"><summary>Earlier recordings</summary>' +
         rows.slice(1).map(sundayCard).join("") + '</details>' : "";
       host.innerHTML = '<section class="sunday-coach" aria-label="Sunday coach"><h2>Sunday coach</h2>' +
         sundayCard(rows[0]) + older + '</section>';
     }
+    const open = session.open[host.dataset.sunday];
+    host.querySelectorAll("[data-sunday-key]").forEach(d => { d.open = !!open?.has(d.dataset.sundayKey); });
     host.hidden = false;
-  });
+  }
+  if (session.rows) display(session.rows);
+  else session.reports.then(display);
 }
 
 
@@ -2780,7 +2809,7 @@ function renderMain(active) {
   if (state.view === "map") return renderPassageMap(active);
   if (state.view === "sharing") return renderSharingCenter(active);
   if (state.view === "library") return renderLibrary();
-  if (state.view === "debrief") return '<div hidden data-sunday="debrief"></div>' + renderDebriefPage();
+  if (state.view === "debrief") return renderDebriefPage();
   if (active) return renderWorkspace(active);
   return renderHome(null);
 }
@@ -5226,7 +5255,7 @@ function renderFlow(s){
       <section class="flow-block"><div class="flow-title"><h3>Preparation</h3>${idx ? `<button class="pf-btn" ${bible}>Bible</button>` : ""}</div>
       <p>${escapeHtml(s.date?preachDay(s):"Unscheduled")} · ${escapeHtml(s.format)} · ${Number(s.length)||42} min</p>
       ${flowSwitch(s)}</section>
-      <div hidden data-sunday="prep"></div>
+      <section hidden class="flow-block" data-sunday="prep"></section>
       <section class="flow-block"><div class="flow-title"><h3>Sermon notes</h3><button class="pf-btn" data-action="capture-open">+ Note</button></div>
       ${filed.length?filed.map(e=>`<details class="flow-fold"><summary>${escapeHtml(e.kind)} · ${escapeHtml(e.body.slice(0,45))}</summary><p class="flow-text">${escapeHtml(e.body)}</p></details>`).join(""):'<p class="pf-helper">File a thought here while you study. It stays outside the manuscript until you add it.</p>'}
       <button class="pf-btn" data-action="flow-notes">Organize notes</button></section>
@@ -9938,6 +9967,7 @@ function renderDebriefPage(active = getActive(), resultsOnly = false) {
             <h1 class="pf-h1">All caught up</h1>
           <p class="pf-page-sub">Every preached sermon has been debriefed (or marked as not needing one). Completed debriefs are filed with their sermons in <button class="pf-inline-link" data-view="journal">Notes</button>.</p>
         </div>
+        <div hidden data-sunday="debrief"></div>
         <div class="pf-empty">The next sermon you preach will show up here for review.</div>
       </div>
     `;
@@ -9949,6 +9979,7 @@ function renderDebriefPage(active = getActive(), resultsOnly = false) {
             <h1 class="pf-h1">Sunday debrief</h1>
           <p class="pf-page-sub">Once a sermon is preached (or its date passes), it shows up here to debrief: what landed, what was unclear, what should shape future preaching. Each debrief stays attached to its sermon so you can look it up later.</p>
         </div>
+        <div hidden data-sunday="debrief"></div>
         <div class="pf-empty">No preached sermons yet. After your first Sunday with Preach Flow, the debrief becomes the first step of every new week.</div>
       </div>
     `;
@@ -9995,6 +10026,7 @@ function renderDebriefPage(active = getActive(), resultsOnly = false) {
         <h1 class="pf-h1">Sunday debrief</h1>
 
       </div>
+      <div hidden data-sunday="debrief"></div>
 
       <section class="pf-card-box pf-checklist-card">
         <div class="pf-form-grid">
