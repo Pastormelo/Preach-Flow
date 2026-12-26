@@ -3072,7 +3072,22 @@ p {
 /* =====================================================================
    Pulpit View - focused preaching interface (practice + live)
    ===================================================================== */
+/* The lectern palette is independent of the surrounding app's theme.
+   Controls stay in place. Only the text between them scrolls. */
 .pf-pulpit {
+  --pv-bg: #17191d;
+  --pv-fg: #f5f2ec;
+  --pv-muted: #bdc3cc;
+  --pv-line: #393e47;
+  --pv-chip: #24282f;
+  --pv-active: #424954;
+  --pv-accent: #ffb36f;
+  --pv-note: #93d7cb;
+  --pv-story: #9bcaff;
+  --pv-application: #b1df8c;
+  --pv-cue: #c6b6ff;
+  --pv-warn: #ffac9e;
+  --pv-inset: clamp(12px, 2vw, 30px);
   position: fixed;
   inset: 0;
   z-index: 80;
@@ -3080,236 +3095,401 @@ p {
   flex-direction: column;
   overflow: hidden;
   padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
+  font-family: var(--font-body);
+  color-scheme: dark;
+  color: var(--pv-fg);
+  background: var(--pv-bg);
 }
-.pf-pulpit.theme-light { background: #fdfaf5; color: #23272e; --pv-muted: #6b7480; --pv-line: #e5e0d6; --pv-chip: #f0ebe1; }
-.pf-pulpit.theme-dark { background: #16181c; color: #f0ede6; --pv-muted: #9aa2ad; --pv-line: #2c313a; --pv-chip: #23272e; }
-.pf-pulpit.theme-contrast { background: #000; color: #fff; --pv-muted: #d6d6d6; --pv-line: #444; --pv-chip: #1a1a1a; }
+.pf-pulpit.theme-light {
+  color-scheme: light;
+  --pv-bg: #fffdf8;
+  --pv-fg: #20252b;
+  --pv-muted: #505a66;
+  --pv-line: #dcd8ce;
+  --pv-chip: #f3f0e9;
+  --pv-active: #dedbd1;
+  --pv-accent: #914200;
+  --pv-note: #146559;
+  --pv-story: #235a94;
+  --pv-application: #3c6725;
+  --pv-cue: #604399;
+  --pv-warn: #a12e25;
+}
+.pf-pulpit.theme-contrast {
+  --pv-bg: #000;
+  --pv-fg: #fff;
+  --pv-muted: #eee;
+  --pv-line: #828282;
+  --pv-chip: #121212;
+  --pv-active: #343434;
+  --pv-accent: #ffda80;
+  --pv-note: #a2fff0;
+  --pv-story: #b7dbff;
+  --pv-application: #ccff99;
+  --pv-cue: #e2d6ff;
+  --pv-warn: #ffbbaa;
+}
 
-.pf-pulpit-bar {
+.pf-pulpit-bar,
+.pf-pulpit-identity,
+.pf-pulpit-tools,
+.pf-reader-aids,
+.pf-pulpit-nav,
+.pf-pulpit-timing,
+.pf-run-actions,
+.pf-recall-controls {
   display: flex;
   align-items: center;
-  gap: 12px;
-  flex-wrap: wrap;
-  padding: 12px 18px;
+  gap: 8px;
+}
+.pf-pulpit-bar {
+  flex: none;
+  justify-content: space-between;
+  padding: 10px var(--pv-inset);
   border-bottom: 1px solid var(--pv-line);
 }
-.pf-pulpit-bar.bottom {
-  border-bottom: 0;
-  border-top: 1px solid var(--pv-line);
-  justify-content: space-between;
+.pf-pulpit-bar.bottom { border: 0; border-top: 1px solid var(--pv-line); }
+.pf-pulpit-header {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+  grid-template-areas: "identity aids tools";
 }
-.pf-pulpit-controls {
-  transition: opacity 0.5s var(--ease-out);
+.pf-pulpit-identity { grid-area: identity; min-width: 0; }
+.pf-pulpit [data-action="pulpit-exit"], .pf-pulpit-btn svg { flex: none; }
+.pf-pulpit-id {
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--pv-muted);
+  padding-left: 14px;
+  border-left: 1px solid var(--pv-line);
 }
-.pf-pulpit:not(.controls-on) .pf-pulpit-controls {
-  opacity: 0;
-  pointer-events: none;
-}
-.pf-pulpit-btn {
-  min-width: 44px;
-  min-height: 40px;
-  padding: 8px 13px;
-  border-radius: 0;
-  border: 1px solid var(--pv-line);
+.pf-pulpit-tools { grid-area: tools; justify-self: end; gap: 2px; }
+.pf-reader-aids { grid-area: aids; justify-content: center; }
+.pf-pulpit-seg, .pf-pulpit-aids {
+  display: flex;
+  gap: 2px;
+  padding: 3px;
   background: var(--pv-chip);
-  color: inherit;
-  font-family: var(--font-display);
-  font-weight: 700;
-  font-size: 14px;
+  border-radius: 11px;
+}
+.pf-pulpit-btn, .pf-pulpit-chip, .pf-pulpit-seg button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  min-height: 44px;
+  min-width: 44px;
+  padding: 6px 13px;
+  background: var(--pv-chip);
+  color: var(--pv-fg);
+  border: 0;
+  border-radius: 8px;
+  font: 600 14px/1.25 var(--font-body);
+  white-space: nowrap;
   cursor: pointer;
 }
-.pf-pulpit-btn:disabled { opacity: 0.35; cursor: default; }
-.pf-pulpit-chip {
-  padding: 7px 14px;
-  border-radius: 0;
-  border: 1px solid var(--pv-line);
+.pf-pulpit-tools .pf-pulpit-btn, .pf-pulpit [data-action=pulpit-exit] {
+  background: transparent;
+  padding: 6px;
+  font-size: 16px;
+}
+.pf-pulpit-seg button, .pf-pulpit-aids button {
   background: transparent;
   color: var(--pv-muted);
-  font-family: var(--font-display);
-  font-weight: 700;
-  font-size: 13px;
-  cursor: pointer;
+  padding-inline: 12px;
 }
-.pf-pulpit-chip.active { background: var(--brand); border-color: var(--brand); color: #20242a; }
-.pf-pulpit-modes { display: flex; gap: 6px; }
-.pf-pulpit-id {
-  font-family: var(--font-display);
-  font-weight: 700;
-  font-size: 13.5px;
-  color: var(--pv-muted);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  flex: 1;
-  min-width: 120px;
+.pf-pulpit [aria-pressed=true], .pf-pulpit [aria-expanded=true] {
+  color: var(--pv-fg);
+  background: var(--pv-active);
 }
-.pf-pulpit-tools { display: flex; gap: 6px; }
+.pf-pulpit-btn:disabled { opacity: .45; cursor: default; }
+.pf-pulpit .pf-pulpit-start { min-width: 80px; }
+.pf-pulpit .pf-pulpit-start.go { background: #ff9f53; color: #221506; }
+.pf-pulpit .pf-optional { background: transparent; border: 1px solid var(--pv-line); }
+.pf-pulpit .pf-pulpit-btn:active:not(:disabled) { box-shadow: inset 0 0 0 2px currentColor; }
+@media (hover:hover) {
+  .pf-pulpit button:hover:not(:disabled) { box-shadow: inset 0 0 0 1px currentColor; }
+}
+.pf-root .pf-pulpit :is(button, input, select):focus-visible {
+  outline: 2px solid var(--pv-accent);
+  outline-offset: -2px;
+}
+.pf-pulpit-progress { flex: 0 0 3px; background: var(--pv-line); }
+.pf-pulpit-progress i { display: block; height: 100%; background: var(--pv-accent); }
 
-.pf-pulpit-progress {
-  height: 4px;
-  background: var(--pv-line);
-}
-.pf-pulpit-progress i {
-  display: block;
-  height: 100%;
-  background: var(--brand);
-  transition: width 0.3s var(--ease-out);
-}
-
-.pf-pulpit-body {
+/* Constrain display settings to the space between the two control bars. */
+.pf-pulpit-reading {
   flex: 1;
+  min-height: 0;
+  position: relative;
+  display: flex;
+  flex-direction: column;
+}
+.pf-pulpit-body, .pf-recall-body {
+  flex: 1;
+  min-height: 0;
   overflow-y: auto;
-  padding: 30px 22px 60px;
-  -webkit-overflow-scrolling: touch;
+  overscroll-behavior: contain;
+  overflow-wrap: anywhere;
+  padding: clamp(18px, 4vh, 44px) clamp(17px, 5vw, 64px) 60px;
 }
-.pf-pulpit.narrow .pf-pulpit-body > * { max-width: 760px; margin-left: auto; margin-right: auto; }
-.pf-pulpit.wide .pf-pulpit-body > * { max-width: 1020px; margin-left: auto; margin-right: auto; }
+.pf-pulpit-body > * { max-width: 760px; margin-inline: auto; }
+.pf-pulpit.wide .pf-pulpit-body > * { max-width: 1020px; }
 .pf-pulpit-head {
   display: flex;
-  align-items: baseline;
-  gap: 14px;
   flex-wrap: wrap;
-  margin-bottom: 20px;
-  padding-bottom: 12px;
+  align-items: baseline;
+  column-gap: 14px;
+  row-gap: 6px;
+  margin-bottom: .85em;
+  padding-bottom: .65em;
   border-bottom: 1px solid var(--pv-line);
+  line-height: 1.45;
 }
-.pf-pulpit-passage {
-  font-family: var(--font-display);
-  font-weight: 800;
-  font-size: 0.72em;
-  color: var(--brand);
-}
-.pf-pulpit-idea { font-size: 0.6em; color: var(--pv-muted); }
-.pf-pulpit-title {
-  font-family: var(--font-display);
-  font-weight: 800;
-  font-size: 1.15em;
-  margin: 0 0 0.5em;
-}
+.pf-pulpit-passage { color: var(--pv-accent); font-weight: 750; font-size: max(16px, .77em); }
+.pf-pulpit-idea { color: var(--pv-muted); font-size: max(16px, .75em); }
+.pf-pulpit-title { font: 700 1.24em/1.23 var(--font-display); letter-spacing: -.028em; margin: 0 0 .55em; }
 .pf-pulpit-section { margin-bottom: 2em; }
-.pf-pulpit-section.current .pf-pulpit-title { color: var(--brand); }
-.pf-pulpit-section blockquote {
-  border-left: 4px solid var(--brand);
+/* Allow even a short final section to reach the top in continuous mode. */
+.pf-pulpit-section[id]:last-child { min-height: 100%; margin-bottom: 0; }
+.pf-pulpit-section > p + p { margin-top: .65em; }
+.pf-pulpit-section blockquote, .pf-pulpit-section .pf-b {
+  --pv-label: var(--pv-muted);
+  border: 0;
+  border-left: 3px solid var(--pv-label);
+  border-radius: 0 10px 10px 0;
   background: var(--pv-chip);
-  padding: 0.5em 0.9em;
-  margin: 0.8em 0;
-  border-radius: 0;
+  color: var(--pv-fg);
+  padding: .62em .85em;
+  margin: .9em 0;
+  line-height: 1.55;
 }
-.pf-pulpit-section .pf-b-note { opacity: 0.62; font-size: 0.82em; font-style: italic; }
-.pf-pulpit.hide-notes .pf-b-note { display: none; }
-.pf-pulpit-section .pf-b-cue {
-  font-size: 0.7em;
-  font-family: var(--font-display);
-  font-weight: 700;
-  color: var(--brand);
-  border: 1px dashed var(--brand);
-  border-radius: 0;
-  padding: 0.4em 0.8em;
-  margin: 0.8em 0;
+.pf-pulpit-section .pf-b::before {
+  font: 700 max(13px, .58em)/1.45 var(--font-body);
+  letter-spacing: .06em;
+  color: var(--pv-label);
+  margin-bottom: .35em;
 }
-.pf-pulpit.hide-cues .pf-b-cue { display: none; }
-.pf-pulpit.hide-refs .pf-scripture-ref { display: none; }
+.pf-pulpit-section :is(.pf-b-scripture, .pf-b-quote, .pf-b-point) { --pv-label: var(--pv-accent); }
+.pf-pulpit-section .pf-b-point::before { content: "Point"; }
+.pf-pulpit-section .pf-b-sub::before { content: "Subpoint"; }
+.pf-pulpit-section :is(.pf-b-cue, .pf-b-slide) { --pv-label: var(--pv-cue); font-size: .92em; }
+.pf-pulpit-section .pf-b-note { --pv-label: var(--pv-note); opacity: 1; font-size: .93em; }
+.pf-pulpit-section .pf-b-illustration { --pv-label: var(--pv-story); }
+.pf-pulpit-section .pf-b-application {
+  --pv-label: var(--pv-application);
+  border-left: 5px double var(--pv-label);
+}
+.pf-pulpit-section .pf-b-respond { --pv-label: var(--pv-warn); }
+.pf-pulpit-section .pf-scripture-ref { color: var(--pv-accent); }
+.pf-pulpit-section .pf-scripture-attr { color: var(--pv-muted); font-size: max(14px,.7em); }
+.pf-pulpit.hide-notes .pf-b-note,
+.pf-pulpit.hide-cues :is(.pf-b-cue, .pf-b-slide),
+.pf-pulpit.hide-refs .pf-scripture-ref,
+.pf-pulpit-section .pf-b-scripture[data-pulpit="0"] { display: none; }
 .pf-pulpit-next {
-  margin-top: 26px;
-  padding-top: 14px;
-  border-top: 1px dashed var(--pv-line);
-  font-family: var(--font-display);
-  font-weight: 700;
-  font-size: 0.62em;
+  margin-top: 1.5em;
+  padding-top: .8em;
+  border-top: 1px solid var(--pv-line);
+  font-size: max(16px,.75em);
+  font-weight: 600;
   color: var(--pv-muted);
 }
-
+/* Large screens retain the tap gutters without covering manuscript text. */
 .pf-pulpit-zone {
   position: absolute;
   top: 20%;
   bottom: 20%;
-  width: 14%;
+  width: max(4vw, 50vw - 415px);
   border: 0;
+  padding: 0;
   background: transparent;
   cursor: pointer;
-  z-index: 5;
 }
+.pf-pulpit.wide .pf-pulpit-zone { width: max(4vw, 50vw - 545px); }
 .pf-pulpit-zone.left { left: 0; }
 .pf-pulpit-zone.right { right: 0; }
 
-.pf-pulpit-nav { display: flex; align-items: center; gap: 12px; }
-.pf-pulpit-count { font-family: var(--font-display); font-weight: 800; font-size: 13.5px; color: var(--pv-muted); min-width: 52px; text-align: center; }
-.pf-pulpit-timing { display: flex; align-items: center; gap: 12px; }
-.pf-pulpit-timer {
+.pf-pulpit-nav, .pf-pulpit-timing, .pf-run-actions { flex: none; }
+.pf-pulpit-nav .pf-pulpit-seg { margin-left: 12px; }
+.pf-pulpit-count, .pf-pulpit-meta, .pf-word-count, .pf-pulpit-time, .pf-recall-timer {
+  font-variant-numeric: tabular-nums;
+}
+.pf-pulpit-count { font-size: 15px; font-weight: 650; min-width: 54px; text-align: center; }
+.pf-pulpit-meta, .pf-word-count, .pf-pulpit-time .flow-pace { font-size: 13px; color: var(--pv-muted); font-weight: 550; }
+.pf-pulpit-meta { display: grid; margin-inline: 10px; }
+.pf-pulpit-time {
+  display: grid;
+  place-content: center;
+  justify-items: center;
+  line-height: 1.2;
+  gap: 2px;
+  margin-inline: 5px;
+  min-width: 44px;
+  min-height: 44px;
   border: 0;
+  padding: 0;
   background: transparent;
   color: inherit;
-  font-family: var(--font-display);
-  font-weight: 800;
-  font-size: 26px;
-  font-variant-numeric: tabular-nums;
   cursor: pointer;
 }
-.pf-pulpit-timer.over { color: #ff6b62; }
-.pf-pulpit-meta { font-size: 12.5px; font-weight: 600; color: var(--pv-muted); }
-.pf-pulpit-marks { display: flex; gap: 6px; flex-wrap: wrap; }
-
+.pf-pulpit-timer { font-size: 23px; font-weight: 750; }
+.pf-pulpit .over { color: var(--pv-warn); }
+.pf-pulpit .limit { color: white; background: #a21616; padding-inline: .25em; border-radius: 6px; }
+.pf-pulpit .pf-run-toggle { display: none; }
+.pf-pulpit-settings, .pf-run-actions.open {
+  overscroll-behavior: contain;
+}
 .pf-pulpit-settings {
   position: absolute;
-  top: 64px;
-  right: 18px;
-  z-index: 20;
-  width: 290px;
+  top: 6px;
+  right: var(--pv-inset);
+  z-index: 10;
+  width: min(360px, 100% - 2 * var(--pv-inset));
+  max-height: calc(100% - 12px);
+  overflow: auto;
   background: var(--pv-chip);
   border: 1px solid var(--pv-line);
-  border-radius: 0;
-  padding: 12px 16px;
-  box-shadow: none;
+  border-radius: 13px;
+  padding: 6px 16px;
+  box-shadow: 0 14px 45px #0003;
 }
 .pf-pulpit-settings-row {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
-  padding: 8px 0;
-  font-size: 13.5px;
-  font-weight: 600;
+  gap: 6px;
+  padding-block: 5px;
+  min-height: 50px;
+  font-size: 14px;
+  font-weight: 550;
   border-bottom: 1px solid var(--pv-line);
 }
 .pf-pulpit-settings-row:last-child { border-bottom: 0; }
-
-.pf-pulpit-practice {
-  position: absolute;
-  left: 18px;
-  bottom: 84px;
-  z-index: 15;
-  width: min(340px, calc(100vw - 36px));
-  background: var(--pv-chip);
+.pf-pulpit-settings-row :is(.pf-pulpit-chip,.pf-pulpit-seg), .pf-root .pf-pulpit .pf-select {
   border: 1px solid var(--pv-line);
-  border-radius: 0;
-  padding: 12px 14px;
+  background: var(--pv-bg);
+  color: var(--pv-fg);
 }
-.pf-pulpit-practice-head {
-  display: flex;
-  justify-content: space-between;
-  gap: 10px;
-  font-size: 12.5px;
-  margin-bottom: 8px;
-  color: var(--pv-muted);
+.pf-pulpit-settings-row .pf-pulpit-seg button { padding-inline: 9px; }
+.pf-pulpit-settings-row input { width: 21px; height: 21px; accent-color: var(--pv-accent); }
+.pf-recall .pf-pulpit-bar { justify-content: center; }
+.pf-recall-body { text-align: center; padding-top: clamp(18px, 7vh, 75px); }
+.pf-recall-timer { width: fit-content; margin-inline: auto; font-size: clamp(46px, 13vw, 104px); font-weight: 800; line-height: 1.1; }
+.pf-recall-body .flow-pace { font-weight: 650; margin-bottom: 14px; }
+.pf-recall-controls { justify-content: center; flex-wrap: wrap; margin-top: 12px; }
+.pf-recall-body section { max-width: 56ch; margin: 24px auto; }
+.pf-recall-body h2 { font-size: clamp(26px, 4vw, 50px); line-height: 1.25; margin-bottom: 12px; }
+.pf-recall-body .pf-recall-wording { font-size: clamp(19px, 2vw, 28px); line-height: 1.5; margin: 12px 0; }
+
+@media (max-width: 1240px) {
+  .pf-pulpit-timing + .pf-word-count { display: none; }
 }
-.pf-pulpit-practice-head strong { color: inherit; font-family: var(--font-display); }
-.pf-pulpit-practice .pf-ws-input {
-  background: transparent;
-  color: inherit;
-  border-color: var(--pv-line);
-  font-size: 13.5px;
+@media (max-width: 1020px) {
+  .pf-pulpit-header { grid-template-columns: minmax(0, 1fr) auto auto; }
+  .pf-pulpit-header .pf-pulpit-id { display: none; }
+  .pf-pulpit-header .pf-pulpit-identity { min-width: max-content; }
+  .pf-pulpit-bar { padding: 7px 12px; }
+  .pf-pulpit-nav .pf-pulpit-btn { padding: 6px; }
+  .pf-pulpit-meta { margin-inline: 4px; }
+}
+@media (max-width: 880px) {
+  .pf-pulpit-header {
+    grid-template-areas: "identity tools" "aids aids";
+    grid-template-columns: minmax(0, 1fr) auto;
+    row-gap: 3px;
+  }
+  .pf-pulpit-header .pf-pulpit-id { display: block; }
+  .pf-pulpit-header .pf-pulpit-identity { min-width: 0; }
+  .pf-pulpit-body { padding-top: 18px; }
+  .pf-pulpit-bar.bottom { padding: 7px 10px; }
+  .pf-pulpit-zone { display: none; }
+  .pf-pulpit-nav .pf-pulpit-btn span { display: none; }
+  .pf-pulpit-nav, .pf-pulpit-timing { gap: 4px; }
+  .pf-pulpit-nav .pf-pulpit-seg { margin-left: 4px; }
+}
+/* Leave room for wide system fonts and the projected end time on tablets. */
+@media (max-width: 1180px) {
+  .pf-pulpit .pf-run-toggle { display: inline-flex; background: transparent; padding: 4px; }
+  .pf-run-actions { display: none; }
+  .pf-run-actions.open {
+    display: flex;
+    flex-wrap: wrap;
+    position: absolute;
+    z-index: 10;
+    right: 10px;
+    bottom: calc(67px + env(safe-area-inset-bottom));
+    max-width: calc(100% - 20px);
+    max-height: calc(100% - 80px - env(safe-area-inset-bottom));
+    overflow: auto;
+    padding: 14px;
+    background: var(--pv-chip);
+    color: var(--pv-fg);
+    border-radius: 12px;
+    border: 1px solid var(--pv-line);
+    box-shadow: 0 10px 28px #0003;
+  }
+  .pf-run-actions .pf-pulpit-btn { background: var(--pv-bg); }
+}
+@media (max-width: 620px) {
+  .pf-pulpit-header, .pf-recall .pf-pulpit-bar { padding: 5px 8px; gap: 4px; }
+  .pf-pulpit-header .pf-pulpit-id { padding-left: 8px; font-size: 14px; }
+  .pf-pulpit-identity { gap: 2px; }
+  .pf-pulpit-settings { padding-inline: 12px; }
+  .pf-pulpit-nav .pf-pulpit-seg { display: none; }
+  .pf-pulpit-bar.bottom { padding: 6px 8px; gap: 2px; }
+  .pf-pulpit-nav, .pf-pulpit-timing, .pf-pulpit-tools { gap: 0; }
+  .pf-pulpit-nav .pf-pulpit-btn { background: transparent; }
+  .pf-pulpit-count { min-width: 42px; font-size: 14px; }
+  .pf-pulpit-time { margin: 0 7px 0 0; }
+  .pf-pulpit .pf-pulpit-start { padding-inline: 9px; min-width: 66px; }
+  .pf-pulpit-timer { font-size: 20px; }
+  .pf-pulpit-time .flow-pace { font-size: 12px; }
+  .pf-pulpit-aids button, .pf-pulpit .pf-optional { font-size: 13px; padding-inline: 8px; }
+  .pf-reader-aids { gap: 5px; }
+  .pf-run-actions .pf-pulpit-meta { width: 100%; margin-bottom: 4px; }
+  .pf-run-actions .pf-pulpit-btn { flex: 1; }
+  .pf-pulpit-nav + .pf-word-count { max-width: 47%; text-align: right; }
+}
+@media (max-width: 430px) {
+  .pf-pulpit-header .pf-pulpit-id { display: none; }
+  .pf-pulpit-aids button, .pf-pulpit .pf-optional { padding-inline: 6px; }
+}
+@media (max-width: 389px) {
+  .pf-pulpit .pf-pulpit-start { min-width: 60px; font-size: 13px; padding-inline: 5px; }
+  .pf-pulpit-time { margin-right: 4px; }
+  .pf-pulpit .pf-pulpit-aids button { padding-inline: 4px; }
+}
+@media (max-width: 374px) {
+  .pf-pulpit-header, .pf-pulpit-bar.bottom, .pf-recall .pf-pulpit-bar { padding-inline: 4px; }
+  .pf-pulpit .pf-pulpit-aids button, .pf-pulpit .pf-optional { font-size: 12px; }
+  .pf-pulpit-time .flow-pace { display: none; }
+  .pf-pulpit-timer { font-size: 17px; }
+  .pf-pulpit-count { min-width: 34px; font-size: 12px; }
+}
+@media (max-height: 500px) {
+  .pf-pulpit-header, .pf-pulpit-bar.bottom { padding-block: 3px; }
+  .pf-pulpit-body { padding-top: 10px; }
+  .pf-pulpit-header .pf-pulpit-id { display: none; }
+  .pf-pulpit-aids button, .pf-pulpit .pf-optional { font-size: 13px; padding-inline: 6px; }
+}
+@media (max-width: 350px) {
+  .pf-pulpit .pf-optional { width: 64px; white-space: normal; text-wrap: balance; padding-inline: 3px; }
+  .pf-pulpit-count { word-spacing: -.25em; }
+  .pf-pulpit .pf-pulpit-start { font-size: 12px; padding-inline: 3px; }
+  .pf-pulpit-time .limit { font-size: 16px; padding-inline: .15em; }
+}
+@media (min-width: 720px) and (max-height: 500px) {
+  .pf-pulpit-header {
+    grid-template-columns: minmax(0,1fr) auto minmax(max-content,1fr);
+    grid-template-areas: "identity aids tools";
+  }
 }
 
-@media (max-width: 880px) {
-  .pf-pulpit-bar { padding: 10px 12px; gap: 8px; }
-  .pf-pulpit-id { display: none; }
-  .pf-pulpit-body { padding: 22px 16px 120px; }
-  .pf-pulpit-practice { bottom: 128px; }
-  .pf-pulpit-bar.bottom { padding-bottom: calc(10px + env(safe-area-inset-bottom)); }
-}
-@media (prefers-reduced-motion: reduce) {
-  .pf-pulpit-controls { transition: none; }
-}
 
 /* ---- structured sermon blocks ---- */
 .pf-b {
@@ -3362,13 +3542,6 @@ p {
 .pf-slide-title { font-family: var(--font-display); font-weight: 800; font-size: 0.9em; }
 .pf-scripture-flags { display: flex; gap: 18px; flex-wrap: wrap; margin-top: 10px; }
 .pf-scripture-flags .pf-toggle-row { flex: 0 0 auto; }
-
-/* ---- Sermon Guide refine card ---- */
-.pf-refine-card {
-  max-width: 860px;
-  margin: 0 auto 14px;
-  border-left: 3px solid var(--brand);
-}
 
 /* ---- Slide Builder ---- */
 .pf-deck-controls {
@@ -4084,37 +4257,6 @@ p {
   }
 }
 
-/* --- Pulpit rehearsal coach --- */
-.pf-pulpit-pace {
-  padding: 9px 12px;
-  border-radius: 0;
-  background: var(--surface-sunken);
-  border: 1px solid var(--border-subtle);
-  font-size: 13px;
-  color: var(--text-secondary);
-  margin-bottom: 8px;
-}
-.pf-pulpit-pace.over {
-  border-color: rgba(178, 58, 54, 0.5);
-  color: #b23a36;
-}
-.pf-pulpit-runs {
-  list-style: none;
-  margin: 0 0 8px;
-  padding: 0;
-}
-.pf-pulpit-runs li {
-  display: flex;
-  align-items: baseline;
-  gap: 10px;
-  padding: 4px 2px;
-  font-size: 12.5px;
-  border-bottom: 1px dashed var(--border-subtle);
-}
-.pf-pulpit-runs li:last-child { border-bottom: 0; }
-.pf-pulpit-runs li span { color: var(--text-muted); }
-.pf-pulpit-runs li em { font-style: normal; margin-left: auto; color: var(--text-muted); }
-
 /* --- Library import queue + echo card --- */
 .pf-lib-drop {
   display: block;
@@ -4166,27 +4308,7 @@ p {
 .pf-lib-echo-row span { color: var(--text-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .pf-lib-echo-row em { font-style: normal; margin-left: auto; flex: none; font-size: 12px; color: var(--text-muted); }
 
-/* --- Pulpit: explicit start button + mobile coach drawer --- */
-.pf-pulpit-start.go {
-  background: var(--brand);
-  border-color: var(--brand);
-  color: #1c1206;
-  font-weight: 700;
-}
 .pf-coach-toggle { margin-left: auto; flex: none; padding: 4px 12px; }
-.pf-pulpit-practice.collapsed { padding: 8px 14px; }
-.pf-pulpit-practice-head { align-items: center; }
-@media (max-width: 760px) {
-  .pf-pulpit-practice {
-    left: 10px;
-    right: 10px;
-    width: auto;
-    bottom: 132px;
-    max-height: 46vh;
-    overflow-y: auto;
-  }
-  .pf-pulpit-practice.collapsed { max-height: none; overflow: visible; }
-}
 
 /* --- Ministry guided wizard --- */
 .pf-wizard-card .pf-wizard-question {
@@ -4247,14 +4369,6 @@ p {
 }
 .pf-lib-browse .pf-select { background: var(--surface-card); }
 
-.pf-pulpit-brandtag {
-  font-family: var(--font-display);
-  font-weight: 800;
-  font-size: 12.5px;
-  letter-spacing: 0.14em;
-  text-transform: uppercase;
-  color: var(--brand);
-}
 
 /* --- Outline Lab movement parts --- */
 .pf-outline-part {
@@ -4557,44 +4671,6 @@ p {
 }
 .pf-rail-devotional svg { margin-top: 1px; }
 
-/* --- Big Refine door under the Sermon Editor --- */
-.pf-refine-launch {
-  max-width: 860px;
-  margin: 16px auto 0;
-  display: flex;
-  flex-direction: column;
-  gap: 12px;
-}
-.pf-refine-big {
-  align-self: stretch;
-  font-size: 14.5px;
-  padding: 12px 20px;
-}
-.pf-refine-options {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
-  padding: 14px;
-  border: 1px solid var(--border-default);
-  border-radius: 0;
-  background: var(--surface-raised);
-}
-.pf-refine-opt {
-  border: 1px solid var(--border-strong);
-  border-radius: 0;
-  background: var(--surface-page);
-  color: var(--text-primary);
-  font-family: var(--font-display);
-  font-weight: 700;
-  font-size: 13px;
-  padding: 9px 14px;
-  cursor: pointer;
-}
-.pf-refine-opt:hover {
-  border-color: var(--brand);
-  background: var(--brand-soft);
-}
-
 /* --- Formatted Sermon Guide output --- */
 .pf-guide-doc {
   font-size: 14.5px;
@@ -4637,37 +4713,6 @@ p {
 }
 .pf-review-rich { white-space: normal; }
 
-
-/* --- Preach It reading-mode toggle (Sections / Scroll) --- */
-.pf-pulpit-seg {
-  display: inline-flex;
-  margin-left: 12px;
-  border: 1px solid rgba(255, 255, 255, 0.22);
-  border-radius: 0;
-  overflow: hidden;
-}
-.pf-pulpit.theme-light .pf-pulpit-seg { border-color: rgba(0, 0, 0, 0.22); }
-.pf-pulpit-seg-btn {
-  border: none;
-  background: transparent;
-  color: inherit;
-  opacity: 0.65;
-  font-family: var(--font-display);
-  font-weight: 700;
-  font-size: 12.5px;
-  padding: 7px 13px;
-  cursor: pointer;
-}
-.pf-pulpit-seg-btn.active {
-  background: var(--brand);
-  color: #1c1206;
-  opacity: 1;
-}
-.pf-pulpit-settings .pf-pulpit-seg { margin-left: 0; }
-@media (max-width: 700px) {
-  .pf-pulpit-seg { margin-left: 8px; }
-  .pf-pulpit-seg-btn { padding: 7px 10px; font-size: 12px; }
-}
 
 /* --- Sermon Guide drafting indicator: flipping book + progress --- */
 .pf-drafting {
@@ -6825,13 +6870,6 @@ h4,
   line-height: 1.78;
   color: var(--pf-fg);
 }
-.pf-refine-launch {
-  padding: 22px 0 0;
-}
-.pf-refine-big {
-  width: auto;
-  padding: 13px 22px;
-}
 /* Section labels inside the manuscript read as mono accent rules. */
 .pf-doc-canvas h2,
 .pf-doc-canvas h3 {
@@ -7757,13 +7795,6 @@ body {
 .pf-captured-note summary { cursor: pointer; padding: 10px 0; }
 .pf-captured-note form { margin-bottom: 8px; }
 .pf-captured-note form label { display: grid; gap: 4px; }
-.pf-pulpit-aids, .pf-recall-controls { display: flex; gap: 6px; justify-content: center; flex-wrap: wrap; }
-.pf-pulpit-aids { padding: 6px; }
-.pf-pulpit-aids button, .pf-recall .pf-pulpit-btn { min-height: 44px; }
-.pf-pulpit-aids button[aria-pressed="true"] { outline: 2px solid currentColor; outline-offset: -2px; }
-.pf-recall-body { padding: clamp(22px, 7vh, 75px) 16px 24px; text-align: center; overflow: auto; }
-.pf-recall-timer { font-weight: 900; font-variant-numeric: tabular-nums; font-size: clamp(54px, 14vw, 110px); line-height: 1; }
-.pf-recall-body section { max-width: 56ch; margin: 24px auto; }
 @media (max-width: 700px) {
   .pf-brand { min-width: 0; padding-inline: 10px; gap: 6px; }
   .pf-brand-text { font-size: clamp(13px, 4vw, 19px); white-space: nowrap; }
@@ -7792,7 +7823,7 @@ body {
 .flow-side>.pf-btn { margin:16px; }
 .flow-heading { font:900 clamp(32px,4vw,66px)/1.03 var(--font-display); text-transform:uppercase; letter-spacing:-.045em; margin:0; }
 .flow-lead { margin:12px 0 22px; color:var(--pf-dim); font-size:clamp(17px,1.4vw,21px); line-height:1.5; }
-.flow-title,.flow-switch,.flow-actions,.flow-cue,.flow-marks,.flow-option,.flow-reader-bar,.flow-check { display:flex; flex-wrap:wrap; align-items:center; gap:10px; }
+.flow-title,.flow-switch,.flow-actions,.flow-cue,.flow-marks,.flow-option,.flow-check { display:flex; flex-wrap:wrap; align-items:center; gap:10px; }
 .flow-switch,.flow-title { justify-content:space-between; }
 .flow-switch { margin-bottom:22px; }
 .pf-fade > .flow-switch { padding:8px 18px; margin:0; }
@@ -7821,16 +7852,6 @@ body {
 .flow-cue strong { flex:1; overflow-wrap:anywhere; }
 .flow-marks { margin:12px 0 28px; }
 .flow-marks button[aria-pressed=true],.flow-cue button[aria-pressed=true] { color:var(--pf-inv-fg); background:var(--pf-inv-bg); }
-.flow-reader-bar { justify-content:center; gap:6px; padding:4px 6px; }
-.flow-pace { font-weight:700; font-variant-numeric:tabular-nums; }
-.pf-pulpit .pf-pulpit-btn { min-height:44px; }
-.pf-pulpit .pf-recall-controls { margin-top:12px; }
-.pf-recall-body .flow-pace { margin:2px 0 12px; }
-.pf-recall-body .pf-recall-wording { font-size:clamp(19px,2vw,28px); line-height:1.5; margin:12px 0; }
-.pf-recall-body h2 { font-size:clamp(26px,4vw,50px); overflow-wrap:anywhere; }
-.pf-pulpit .pf-pulpit-timing { flex-wrap:wrap; gap:6px; }
-.pf-pulpit.theme-dark .over,.pf-pulpit.theme-contrast .over { color:#ffb067; }
-.pf-pulpit [data-practice-timer].limit { background:#a21616; color:white; }
 .flow-offline { background:var(--pf-acc-wash); color:var(--pf-fg); padding:10px 20px; font-size:14px; }
 .pf-banner { color:var(--pf-fg); }
 .pm-vnum,.pm-launch-stat strong { color:var(--pf-acc-text); }
@@ -7852,7 +7873,6 @@ body {
  .pf-strip-tab { padding-inline:12px; min-height:44px; }
  .pf-strip-meta { flex:0 0 auto; border-top:0; padding-inline:10px; height:44px; }
  .flow-switch button,.flow-actions button { font-size:11px; }
- .pf-pulpit .pf-pulpit-btn { padding:6px 10px; }
 }
 @media (max-width:759px) {
  .flow-body {display:block}
@@ -7863,13 +7883,6 @@ body {
  .flow-main .flow-switch { margin:0 0 18px; gap:4px; }
  .flow-switch .pf-btn { padding:8px; font-size:10.5px; letter-spacing:.02em; }
  .flow-main .pf-input,.flow-main .pf-select { font-size:16px; }
- .pf-recall-body { padding:clamp(14px,5vh,45px) 12px 24px; }
- .pf-pulpit .pf-pulpit-btn { font-size:12px; padding:5px 8px; }
- .pf-pulpit .pf-pulpit-bar { padding:5px; gap:5px; justify-content:center; }
- .pf-pulpit .pf-pulpit-tools,.pf-pulpit .pf-pulpit-timing { gap:3px; justify-content:center; }
- .pf-pulpit .pf-pulpit-brandtag,.pf-pulpit .pf-pulpit-id { display:none; }
- .pf-pulpit .pf-pulpit-meta { display:none; }
- .flow-pace { font-size:13px; }
 }
 @media (max-width:700px) {
  .pf-nav {flex-wrap:nowrap; overflow:visible; justify-content:space-between}
@@ -7889,8 +7902,6 @@ body {
 }
 @media (max-height:500px) {
  .pf-root .pf-topbar {position:static}
- .pf-pulpit:not(.pf-recall) { overflow:auto; }
- .pf-pulpit:not(.pf-recall) .pf-pulpit-body { min-height:55dvh; }
 }
 
 /* Reading and preparation. Keep the pulpit's custom type scale independent. */
@@ -7971,7 +7982,23 @@ body {
 .sermon-switch strong {flex-shrink:0;max-width:100%}
 .sermon-switch span {font-weight:400;color:var(--pf-dim)}
 .sermon-links {display:flex;flex-shrink:0;align-items:stretch}
+.sermon-links > .pf-nav-group {display:flex;align-items:stretch}
+.sermon-links .pf-nav-group-btn {height:auto;align-self:stretch}
+.pf-root .sermon-return {padding-inline:0;color:var(--pf-acc-text);max-width:100%;overflow-wrap:anywhere}
 .sermon-links>button {padding:0 17px;color:var(--pf-dim);font-size:14px}
+/* Keep the existing Pulpit tab within reach deep in the Editor. On phones
+   the sermon title scrolls away, leaving just the row of destinations. */
+#app[data-screen^="editor:"] .sermon-bar {position:sticky;top:0;z-index:40}
+@media (min-width:941px) and (min-height:501px) {
+  #app[data-screen^="editor:"] .sermon-bar {top:58px}
+}
+@media (max-width:880px) {
+  #app[data-screen^="editor:"] .pf-page > .pf-toolbar {top:57px}
+}
+@media (max-width:700px) {
+  #app[data-screen^="editor:"] .sermon-bar {top:-42px}
+  #app[data-screen^="editor:"] .pf-page > .pf-toolbar {top:45px}
+}
 .flow-stages {background:var(--pf-sunk);border-bottom:1px solid var(--pf-line);padding:0 var(--pf-gutter)}
 .flow-stages .pf-move-tab {border:0;text-transform:none;font:600 16px/1.3 var(--font-body);letter-spacing:0;gap:7px}
 .flow-stages .pf-move-tab.active,.flow-stages .pf-move-tab.active:hover {color:var(--pf-fg);background:var(--pf-bg);box-shadow:inset 0 3px var(--pf-acc)}
@@ -8123,7 +8150,13 @@ body {
   .guide-grid select,.guide-memory select,.guide-grid textarea,.guide-memory textarea {font-size:16px}
 }
 .guide-settings .guide-heading {display:block;margin:14px 0 7px}
-.guide-settings .pf-subtabs {gap:6px;padding-block:8px}
+.guide-settings .pf-subtabs {gap:4px;padding:8px var(--pf-gutter)}
+.guide-settings .pf-subtabs .pf-chip {border:0;padding:8px 13px;min-height:44px;height:auto;justify-content:center}
+.guide-settings .pf-subtabs [data-action="sign-out"] {color:var(--pf-warn)}
+@media(max-width:700px){
+  .guide-settings .pf-subtabs {display:grid;grid-template-columns:repeat(2,minmax(0,1fr))}
+  .guide-settings .pf-subtabs .pf-chip {margin:0;padding-inline:4px;white-space:normal}
+}
 .guide-settings .guide-grid textarea {min-height:96px}
 .guide-settings :is(#influences,#philosophy) {min-height:150px}
 

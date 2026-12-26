@@ -86,7 +86,8 @@ const CONTRAST_AUDIT = `(() => {
   };
   const out = [];
   for (const el of document.querySelectorAll("*")) {
-    if (![...el.childNodes].some((n) => n.nodeType === 3 && n.textContent.trim().length > 1)) continue;
+    const block = el.matches(".pf-pulpit-section .pf-b");
+    if (!block && ![...el.childNodes].some((n) => n.nodeType === 3 && n.textContent.trim().length > 1)) continue;
     const cs = getComputedStyle(el);
     if (cs.visibility === "hidden" || cs.display === "none" || Number(cs.opacity) < 0.4) continue;
     const rect = el.getBoundingClientRect();
@@ -94,6 +95,13 @@ const CONTRAST_AUDIT = `(() => {
     const fg = parse(cs.color);
     if (!fg) continue;
     const bg = bgOf(el);
+    if (block) {
+      const label = getComputedStyle(el, "::before");
+      const ink = parse(label.color);
+      if (!ink || label.content === "none" || ratio(over(ink, bg), bg) < 4.5 || Number(cs.opacity) < 1) {
+        out.push("Unreadable Pulpit label or faded text in " + el.className);
+      }
+    }
     const flat = fg.a < 1 ? over(fg, bg) : fg;
     const size = parseFloat(cs.fontSize);
     const weight = Number(cs.fontWeight) || 400;
@@ -260,7 +268,189 @@ await go("pipeline");
 check("pipeline drops to passage and status on a phone", (await page.locator(".pf-row-hide").first().isVisible()) === false);
 await shot("drive-mobile");
 
-// ---------- 6. the public pages carry the same language ----------
+// ---------- 6. Pulpit stays legible and keeps the preacher's place ----------
+await page.setViewportSize({ width: 834, height: 1112 });
+await go("editor");
+check("More lines up with the sermon tabs", await page.evaluate(() => {
+  const centers = [...document.querySelectorAll(".sermon-links > button, .sermon-links .pf-nav-group-btn")]
+    .map(btn => btn.getBoundingClientRect().top + btn.offsetHeight / 2);
+  return centers.length === 4 && Math.max(...centers) - Math.min(...centers) <= 2;
+}));
+for (const selector of ['.pf-nav-btn[data-view="journal"]', '.pf-nav-btn[data-view="library"]', '.pf-avatar']) {
+  await page.locator(selector).click();
+  await page.locator(".sermon-return").click({ timeout: 3000 });
+  check("Back to sermon from " + selector, await page.locator(".pf-doc-canvas").isVisible());
+}
+await page.evaluate(() => {
+  const { state, render } = window.__pf;
+  state.sermons[0].title = "No Condemnation, Living by the Spirit and Walking in Freedom";
+  state.sermons[0].notes.manuscript = [
+    "<h2>Opening</h2>",
+    '<div class="pf-b pf-b-note"><p>Pause here.</p></div>',
+    '<div class="pf-b pf-b-scripture" data-pulpit="1"><div class="pf-scripture-ref">John 1:1</div><p>In the beginning</p></div>',
+    '<div class="pf-b pf-b-scripture" data-pulpit="0">Study only</div>',
+    '<div class="pf-b pf-b-cue">Play video</div>',
+    '<div class="pf-b pf-b-slide">Show the text</div>',
+    '<div class="pf-b pf-b-illustration">Picture a dark street.</div>',
+    '<div class="pf-b pf-b-application">Consider the question.</div>',
+    '<div class="pf-b pf-b-quote">A quotation</div>',
+    "<p>IF TIME: extra illustration</p>",
+    "<p>Return to this paragraph.</p>",
+    "<p>This paragraph gives us room to scroll while reading a long manuscript.</p>".repeat(12),
+    "<h2>IF TIME: example</h2><p>Example</p><h2>Closing</h2><p>Response</p>",
+  ].join("");
+  render();
+});
+await page.locator('.sermon-links [data-view="pulpit"]').click();
+for (const appTheme of ["light", "dark"]) {
+  for (const theme of ["light", "dark", "contrast"]) {
+    await page.evaluate(([outer, reader]) => {
+      const { state, ui, render } = window.__pf;
+      state.theme = outer;
+      state.pulpitPrefs.theme = reader;
+      ui.pulpit.panel = "display";
+      render();
+    }, [appTheme, theme]);
+    const failures = await page.evaluate(CONTRAST_AUDIT);
+    check("Pulpit text, labels and controls clear AA in " + appTheme + "/" + theme,
+      await page.locator(".pf-pulpit-section .pf-b:visible").count() === 7 && !failures.length, failures.join(" | "));
+    check("Illustration and application have distinct labels and borders in " + appTheme + "/" + theme,
+      await page.evaluate(() => {
+        const story = document.querySelector(".pf-b-illustration");
+        const application = document.querySelector(".pf-b-application");
+        return getComputedStyle(story, "::before").color !== getComputedStyle(application, "::before").color &&
+          getComputedStyle(story).borderLeftStyle !== getComputedStyle(application).borderLeftStyle;
+      }));
+  }
+}
+await page.keyboard.press("Escape");
+for (const [width, height] of [[320,568], [390,844], [568,320], [667,375], [844,390], [834,1112], [1024,768], [1112,834], [1280,800], [1440,900]]) {
+  await page.setViewportSize({width, height});
+  const fits = await page.evaluate(() => {
+    const reader = document.querySelector("[data-pulpit-body]");
+    const controls = document.querySelectorAll('.pf-pulpit-bar button, [data-practice-timer]');
+    return reader.clientHeight > innerHeight * 0.45 && reader.scrollWidth <= reader.clientWidth + 1 &&
+      [...controls].every(el => {
+        const r = el.getBoundingClientRect();
+        return !r.width || (r.left >= -1 && r.right <= innerWidth + 1 && r.top >= 0 && r.bottom <= innerHeight + 1);
+      });
+  });
+  check("Pulpit fits " + width + "x" + height, fits);
+  const arrow = await page.locator('[data-action="pulpit-exit"] svg').boundingBox();
+  check("Exit arrow keeps its full size at " + width, arrow?.width >= 21 && arrow.height >= 21, arrow?.width);
+  if (height <= 568) {
+    await page.locator('[data-action="pulpit-settings"]').click();
+    check("Settings leave the timer accessible at " + width, await page.evaluate(() => {
+      const panel = document.querySelector(".pf-pulpit-settings");
+      const button = document.querySelector(".pf-pulpit-start");
+      const r = button.getBoundingClientRect();
+      const visible = button.contains(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2));
+      panel.scrollTop = panel.scrollHeight;
+      return visible && panel.getBoundingClientRect().bottom <= document.querySelector(".pf-pulpit-bar.bottom").getBoundingClientRect().top &&
+        panel.lastElementChild.getBoundingClientRect().bottom <= panel.getBoundingClientRect().bottom;
+    }));
+    await page.keyboard.press("Escape");
+  }
+}
+await page.setViewportSize({width:390, height:844});
+const anchor = page.getByText("Return to this paragraph.", {exact:true});
+await anchor.evaluate(el => el.scrollIntoView({block:"start"}));
+const anchored = () => anchor.evaluate(el =>
+  Math.abs(el.getBoundingClientRect().top - el.closest("main").getBoundingClientRect().top) < 3);
+await page.locator(".pf-pulpit-start").click();
+await page.waitForTimeout(3800);
+check("Timer runs and controls remain visible after idle", await page.evaluate(() => {
+  const controls = ['[data-action="pulpit-exit"]', '[data-practice-timer]', '.pf-pulpit-start', '.pf-pulpit-nav'];
+  return document.querySelector('[data-practice-timer]').textContent !== "0:00" &&
+    controls.every(sel => document.querySelector(sel).checkVisibility({ checkOpacity: true, checkVisibilityCSS: true }));
+}));
+await page.locator("[data-practice-timer]").click();
+check("Tapping the clock pauses without losing the reading position",
+  await page.locator(".pf-pulpit-start").innerText() === "Resume" && await anchored());
+for (const selector of ['[data-action="pulpit-font"][data-delta="1"]', '[data-action="pulpit-theme"]', '.pf-optional']) {
+  await page.locator(selector).click();
+  check("Keep the same paragraph after " + selector, await anchored());
+}
+await page.locator('[data-action="pulpit-settings"]').click();
+check("Changing theme from an open panel redraws the manuscript only once", await page.evaluate(() => {
+  const observer = new MutationObserver(() => {});
+  observer.observe(document.getElementById("app"), {childList:true});
+  document.querySelector('[data-action="pulpit-theme"]').click();
+  const updates = observer.takeRecords().filter(record => record.addedNodes.length);
+  observer.disconnect();
+  return updates.length === 1 && !document.querySelector(".pf-pulpit-settings");
+}));
+await page.locator('[data-action="pulpit-settings"]').click();
+await page.locator('[data-key="showCues"]').click();
+check("Hide both slide and media cues without losing position",
+  await page.locator(".pf-pulpit-section :is(.pf-b-slide, .pf-b-cue):visible").count() === 0 && await anchored());
+await page.locator('.pf-pulpit-settings [data-mode="scroll"]').click();
+await page.keyboard.press("Escape");
+await page.emulateMedia({ reducedMotion: "reduce" });
+await page.locator('.pf-pulpit-nav [data-action="pulpit-next"]').click();
+await page.locator(".pf-pulpit-section.current").filter({hasText: "Closing"}).waitFor({timeout:3000});
+check("Scroll to a short final section with IF TIME hidden", await page.locator(".pf-pulpit-count").innerText() === "2 / 2");
+await page.locator('[data-aid="none"]').click();
+await page.locator('[data-aid="text"]').click();
+check("Switching aids keeps the section", await page.locator(".pf-pulpit-count").innerText() === "2 / 2");
+await page.locator('[data-action="pulpit-exit"]').click();
+check("Exit returns to the Editor after an aid change", await page.locator(".pf-doc-canvas").isVisible());
+await page.setViewportSize({width:320,height:568});
+const entry = await page.evaluate(() => {
+  const {state,render} = window.__pf;
+  const s = state.sermons[0];
+  s.notes.manuscript = "<h2>Opening</h2><p>What if time stood still?</p>" + "<p>A longer sermon.</p>".repeat(80);
+  s.hideOptional = false;
+  render();
+  window.scrollTo(0,1200);
+  const button = document.querySelector('.sermon-links [data-view="pulpit"]');
+  const r = button.getBoundingClientRect();
+  return { y: scrollY, accessible: button.contains(document.elementFromPoint(r.x+r.width/2,r.y+r.height/2)),
+    phase: s.activePhase, guided:s.guided, runs:s.practice.runs };
+});
+check("Pulpit is reachable mid-manuscript", entry.y > 0 && entry.accessible);
+await page.locator('.sermon-links [data-view="pulpit"]').click();
+check("Hide IF TIME is absent without optional text", await page.locator(".pf-optional").count() === 0);
+await page.evaluate(() => {
+  const {state,render} = window.__pf;
+  state.sermons[0].notes.manuscript += "<h2>IF TIME</h2><p>Extra illustration</p>";
+  render();
+});
+await page.locator(".pf-optional").click();
+check("A standalone IF TIME heading can be hidden", await page.locator(".pf-pulpit-count").innerText() === "1 / 1");
+await page.locator(".pf-optional").click();
+check("Show IF TIME restores the optional section", await page.locator(".pf-pulpit-count").innerText() === "1 / 2");
+const elapsedSeconds = await page.evaluate(() => {
+  const {state,ui,render} = window.__pf;
+  ui.practice.seconds = state.sermons[0].maximum * 60 + 15;
+  render();
+  return ui.practice.seconds;
+});
+check("Over-limit timer stays separate from Resume at 320px", await page.evaluate(() =>
+  document.querySelector(".pf-pulpit-start").getBoundingClientRect().left -
+    document.querySelector("[data-practice-timer]").getBoundingClientRect().right >= 4));
+for (const aid of ["cues", "none"]) {
+  await page.locator('[data-aid="' + aid + '"]').click();
+  const previousTheme = await page.locator(".pf-recall").getAttribute("class");
+  await page.locator('[data-action="pulpit-theme"]').click();
+  check("Timer and theme controls in " + aid, await page.evaluate(() =>
+    !!document.querySelector(".pf-recall-timer.limit") && !!document.querySelector(".pf-pulpit-start.go") &&
+    document.querySelector(".pf-recall").scrollWidth <= innerWidth) &&
+    await page.locator(".pf-recall").getAttribute("class") !== previousTheme);
+}
+await page.locator('[data-action="flow-finish"]').click();
+check("Finish saves exactly one run and restores the original Editor position and prep phase",
+  await page.evaluate(({entry,elapsedSeconds}) => {
+    const {state,ui} = window.__pf;
+    const s = state.sermons[0];
+    return state.view === "editor" && window.scrollY === entry.y && s.activePhase === entry.phase && s.guided === entry.guided &&
+      s.practice.runs === (entry.runs || 0) + 1 && s.practice.lastSeconds === elapsedSeconds &&
+      s.practice.history.at(-1).seconds === elapsedSeconds && !ui.practice.seconds;
+  }, {entry,elapsedSeconds}));
+await page.emulateMedia({ reducedMotion: "no-preference" });
+
+
+// ---------- 7. the public pages carry the same language ----------
 // The marketing homepage, the philosophy page, and a share link all have
 // their own inline styles, so they are checked as their own pages.
 const PUBLIC_PAGES = [
