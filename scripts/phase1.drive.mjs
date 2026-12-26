@@ -113,6 +113,7 @@ try {
       window.__pf.render();
     });
     // Click Word export on a sermon that contains a .pf-b-note block -> must show preview modal first
+    await page.locator('[data-editor-menu="export"]').click();
     await page.locator('[data-action="editor-export-doc"]').click();
     const modal = page.locator('[data-export-confirm]');
     await modal.waitFor({ timeout: 2000 });
@@ -131,6 +132,7 @@ try {
     assert.ok(!excludedContent.includes(PRIVATE_NOTE), ".pf-b-note leaked into default Word export");
 
     // Export WITH explicit opt-in -> .pf-b-note must be included, and manuscript stays intact
+    await page.locator('[data-editor-menu="export"]').click();
     await page.locator('[data-action="editor-export-doc"]').click();
     await modal.waitFor({ timeout: 2000 });
     await modal.locator('[data-action="export-include-personal"]').check();
@@ -600,6 +602,7 @@ try {
       window.__pf.state.view = "editor";
       window.__pf.render();
     });
+    await page.locator('[data-editor-menu="export"]').click();
     await page.locator('[data-action="editor-gdoc-export"]').click();
     const modal = page.locator("[data-export-confirm]");
     await modal.waitFor({ timeout: 2000 });
