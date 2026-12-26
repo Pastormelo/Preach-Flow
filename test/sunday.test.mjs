@@ -36,7 +36,14 @@ function fixture(t, { episodes = [ep], type = "Person", speakers = 1, result = r
     if (u.hostname === "generativelanguage.googleapis.com") {
       state.analyses++;
       assert.ok(!/do not transmit|server-only|Sunday \| Speaker/.test(options.body));
-      const [video] = JSON.parse(options.body).contents[0].parts;
+      const {contents, generationConfig} = JSON.parse(options.body);
+      const [video] = contents[0].parts;
+      assert.equal(generationConfig.mediaResolution,"MEDIA_RESOLUTION_LOW");
+      assert.equal(generationConfig.responseMimeType,"application/json");
+      const schema = generationConfig.responseJsonSchema;
+      assert.deepEqual(schema.required,["usable"]);
+      assert.ok(schema.properties.skill.enum.includes("Conclusion"));
+      assert.deepEqual(schema.properties.strength.required,["seconds","quote","feedback"]);
       assert.equal(video.fileData.fileUri, "https://www.youtube.com/watch?v=ABCDE_12345");
       return json({candidates:[{finishReason:"STOP",content:{parts:[{text: JSON.stringify(result)}]}}]});
     }
@@ -81,6 +88,7 @@ test("disabled and unauthorized calls cannot trigger discovery or a billable rev
   assert.deepEqual((await call({},{})).data,{reports:[]});
   assert.equal((await call({})).code,401);
   assert.equal((await call({authorization:"Bearer wrong"})).code,401);
+  assert.equal((await call({authorization:"Bearer scheduleX"})).code,401);
   assert.equal(s.calls.length,0);
   assert.deepEqual((await call({"x-preachflow-auth":"session","user_id":env.PREACHFLOW_COACH_USER_ID})).data,{reports:[]});
   assert.deepEqual(s.calls,["/auth/v1/user"]);
@@ -127,4 +135,30 @@ test("reject missing evidence, invented categories and invalid timestamps",()=>{
     {strength:report.growth},{exercise:""},{growth:{...report.growth,quote:" "}}]) {
     assert.throws(()=>validate({...report,...change}));
   }
+});
+
+test("minor response drift keeps the complete quote and needs no second analysis", async t => {
+  const quote = "a".repeat(221);
+  const s = fixture(t, {result: {...report, strength: { ...report.strength, quote: "  " + quote + " ",
+    feedback: "b".repeat(555) }, question: " ".repeat(300) + "Why?" }});
+  assert.equal(await run(env,now),"ready");
+  assert.equal(s.rows[0].report.strength.quote, quote);
+  assert.equal(s.rows[0].report.question, "Why?");
+  assert.equal(await run(env,now+86400000),"skipped");
+  assert.equal(s.analyses,1);
+});
+
+test("missing objects and excessive output are controlled validation failures", () => {
+  for (const bad of [null,{usable:true},{...report,strength:null},{...report,growth:undefined},
+    {...report, question:"q".repeat(10000)}]) {
+    assert.throws(()=>validate(bad), error => error instanceof Error && !(error instanceof TypeError));
+  }
+});
+
+test("diagnostics log the failing stage and code without private data", async t => {
+  const logs = [];
+  t.mock.method(console,"error",(...args)=>logs.push(args));
+  t.mock.method(globalThis,"fetch",async()=>new Response("secret sermon title",{status:403}));
+  assert.equal((await call({authorization:"Bearer scheduled"})).code,503);
+  assert.deepEqual(logs,[["[sunday]","publishing",403],["[sunday]","handler","unavailable"]]);
 });
