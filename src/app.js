@@ -1591,7 +1591,7 @@ function render() {
         ${overlays}
       </div>
     `;
-    restoreFocus(focus);
+  restoreFocus(focus);
   restoreScrolls();
     return;
   }
@@ -1620,6 +1620,7 @@ function render() {
     </div>
   `;
   restoreFocus(focus);
+  mountSundayCoach();
   restoreScrolls();
   if (writingReturn) {
     for (const selector of openWritingPanels) app.querySelector(selector).open = true;
@@ -2649,6 +2650,75 @@ function renderProfilePrivacyTab() {
 // ---- Home: the directional landing page ----
 // Every session starts here; the logo always returns here. You choose the
 // work - the app never drops you into a workspace uninvited.
+// Keep recorded feedback out of synced drafts, exports, browser storage and shared views.
+let sundaySession = null;
+
+function sundayDay(row) {
+  return new Date(row.published_at).toLocaleDateString("en-CA", {
+    timeZone: "America/New_York", year: "numeric", month: "2-digit", day: "2-digit"
+  });
+}
+
+function sundayCard(row) {
+  const day = sundayDay(row);
+  const title = row.title.split("|")[0].trim();
+  const heading = escapeHtml(fmtDate(day) + " · " + title);
+  const norm = value => String(value || "").toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim();
+  const matches = state.sermons.filter(s => s.date === day && norm(title) && norm(s.title) === norm(title));
+  const link = matches.length === 1 ? '<button class="pf-btn" data-sermon-card="' +
+    attr(matches[0].id) + '">Open sermon</button>' : "";
+  if (row.status !== "ready" || !row.report) {
+    const message = row.status === "processing" && Date.now() - Date.parse(row.retry_at) < 0
+      ? "Reviewing the recording…" : "Recording review unavailable. " +
+        (row.attempts < 3 && Date.now() - Date.parse(row.published_at) < 6 * 86400000
+          ? "The next scheduled check can retry." : "Check the public video and coach settings.");
+    return '<p><strong>' + heading + '</strong><br>' + message + '</p>';
+  }
+  const r = row.report;
+  function moment(label, m) {
+    const at = Math.floor(m.seconds / 60) + ":" + String(m.seconds % 60).padStart(2, "0");
+    const href = "https://www.youtube.com/watch?v=" + encodeURIComponent(row.video_id) + "&amp;t=" + Number(m.seconds) + "s";
+    return '<h3>' + label + '</h3><a target="_blank" rel="noopener noreferrer" href="' + href +
+      '">▶ ' + at + ' · “' + escapeHtml(m.quote) + '”</a><p>' + escapeHtml(m.feedback) + '</p>';
+  }
+  return '<details class="sunday-card"><summary>' + heading + '</summary>' +
+    '<small>AI feedback from YouTube. Replay each moment to check the wording and timing.</small>' +
+    moment("What worked", r.strength) + moment("Where to grow", r.growth) +
+    '<div class="sunday-practice"><strong>Practice · ' + escapeHtml(r.skill) + '</strong><p>' +
+    escapeHtml(r.exercise) + '</p><p>' + escapeHtml(r.question) + '</p></div>' + link + '</details>';
+}
+
+function mountSundayCoach() {
+  const id = ui.auth.user?.id;
+  const token = ui.auth.accessToken;
+  if (sundaySession && (sundaySession.id !== id || sundaySession.token !== token)) sundaySession = null;
+  const host = app.querySelector("[data-sunday]");
+  if (!host || !id || !token || !navigator.onLine) return;
+  if (!sundaySession || Date.now() >= sundaySession.expires) {
+    const reports = fetch("/api/sunday", { cache: "no-store", headers: { "x-preachflow-auth": token } })
+      .then(r => r.ok ? r.json() : null).then(data => data?.reports || []).catch(() => []);
+    sundaySession = { id, token, expires: Date.now() + 180000, reports };
+  }
+  const session = sundaySession;
+  session.reports.then(rows => {
+    if (session !== sundaySession || ui.auth.user?.id !== id || ui.auth.accessToken !== token ||
+        !host.isConnected || !rows.length) return;
+    const last = rows.find(row => row.status === "ready" && row.report);
+    if (host.dataset.sunday === "prep") {
+      if (!last || !getActive()?.date || getActive().date <= sundayDay(last)) return;
+      host.innerHTML = '<details class="flow-fold"><summary>Practice · ' + escapeHtml(last.report.skill) +
+        '</summary><p>' + escapeHtml(last.report.exercise) + '</p></details>';
+    } else {
+      const older = rows.length > 1 ? '<details class="sunday-history"><summary>Earlier recordings</summary>' +
+        rows.slice(1).map(sundayCard).join("") + '</details>' : "";
+      host.innerHTML = '<section class="sunday-coach" aria-label="Sunday coach"><h2>Sunday coach</h2>' +
+        sundayCard(rows[0]) + older + '</section>';
+    }
+    host.hidden = false;
+  });
+}
+
+
 function renderHome(active) {
   const pending = pendingDebriefSermon();
   const upcoming = state.sermons
@@ -2678,6 +2748,7 @@ function renderHome(active) {
           '<button class="pf-btn pf-btn-primary" data-action="new-sermon">New sermon →</button><button class="pf-btn" data-view="library">Past sermons</button>'}
         </div>
       </section>
+      <div hidden data-sunday="home"></div>
       ${pending ? `<button class="desk-row desk-review" data-action="open-debrief" data-sermon="${attr(pending.id)}"><span>Reflect on ${escapeHtml(pending.passage || "your last sermon")}</span><b>Debrief →</b></button>` : ""}
       <div class="desk-heading desk-next">
         <h2>Coming up</h2><button class="pf-btn pf-btn-ghost" data-view="pipeline">View pipeline →</button>
@@ -2709,7 +2780,7 @@ function renderMain(active) {
   if (state.view === "map") return renderPassageMap(active);
   if (state.view === "sharing") return renderSharingCenter(active);
   if (state.view === "library") return renderLibrary();
-  if (state.view === "debrief") return renderDebriefPage();
+  if (state.view === "debrief") return '<div hidden data-sunday="debrief"></div>' + renderDebriefPage();
   if (active) return renderWorkspace(active);
   return renderHome(null);
 }
@@ -5155,6 +5226,7 @@ function renderFlow(s){
       <section class="flow-block"><div class="flow-title"><h3>Preparation</h3>${idx ? `<button class="pf-btn" ${bible}>Bible</button>` : ""}</div>
       <p>${escapeHtml(s.date?preachDay(s):"Unscheduled")} · ${escapeHtml(s.format)} · ${Number(s.length)||42} min</p>
       ${flowSwitch(s)}</section>
+      <div hidden data-sunday="prep"></div>
       <section class="flow-block"><div class="flow-title"><h3>Sermon notes</h3><button class="pf-btn" data-action="capture-open">+ Note</button></div>
       ${filed.length?filed.map(e=>`<details class="flow-fold"><summary>${escapeHtml(e.kind)} · ${escapeHtml(e.body.slice(0,45))}</summary><p class="flow-text">${escapeHtml(e.body)}</p></details>`).join(""):'<p class="pf-helper">File a thought here while you study. It stays outside the manuscript until you add it.</p>'}
       <button class="pf-btn" data-action="flow-notes">Organize notes</button></section>
