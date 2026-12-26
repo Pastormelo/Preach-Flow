@@ -592,7 +592,7 @@ const ui = {
   pulpit: { mode: "live", section: 0, showSettings: false, startedAt: "", coachCollapsed: null },
   scripture: { show: false, ref: "", text: "", attribution: "", error: "", loading: false, slide: true, pulpit: true, production: true },
   exportConfirm: null,
-  shareRevoking: "",
+  sharePersonalConfirm: null,
   calImport: { show: false, text: "", rows: [], busy: false, gdocs: { open: false, loading: false, files: [], query: "", picked: {} } },
   reader: { show: false, reference: "", translation: "", verses: [], attribution: "", loading: false, error: "", translations: [], target: "" },
   newPassage: "",
@@ -654,6 +654,31 @@ const coachPending = new Map();
 let draftRequestToken = null;
 function isCoachLoading(sermon) {
   return Boolean(sermon && coachPending.has(sermon.id));
+}
+
+const shareOps = new Map();
+const shareVersions = new Map();
+let followLiveTimer = null;
+function shareKey(sermonId, kind) {
+  return `${sermonId}:${kind}`;
+}
+function shareOp(sermonId, kind) {
+  return shareOps.get(shareKey(sermonId, kind))?.op || "";
+}
+function shareVersion(sermonId, kind) {
+  return shareVersions.get(shareKey(sermonId, kind)) || 0;
+}
+function bumpShareVersion(sermonId, kind) {
+  const key = shareKey(sermonId, kind);
+  const next = (shareVersions.get(key) || 0) + 1;
+  shareVersions.set(key, next);
+  return next;
+}
+function clearFollowLiveTimer() {
+  if (followLiveTimer) {
+    clearTimeout(followLiveTimer);
+    followLiveTimer = null;
+  }
 }
 
 // A short, voluntary coaching cycle. Nothing runs in the background.
@@ -916,6 +941,10 @@ function applyStateSnapshot(snapshot) {
   draftRequestToken = null;
   ui.drafting = "";
   ui.exportConfirm = null;
+  ui.sharePersonalConfirm = null;
+  clearFollowLiveTimer();
+  shareOps.clear();
+  shareVersions.clear();
 }
 
 function normalizeSermon(sermon) {
@@ -1506,6 +1535,7 @@ function render() {
     ${ui.reader.show ? renderReaderPanel() : ""}
     ${ui.confirmDeleteId ? renderConfirmDeleteModal() : ""}
     ${ui.exportConfirm ? renderExportConfirmModal() : ""}
+    ${ui.sharePersonalConfirm ? renderSharePersonalConfirmModal() : ""}
     ${ui.scripture.show ? renderScriptureModal() : ""}
     ${renderOnboarding()}
   `;
@@ -8878,6 +8908,13 @@ function shareLink(sermon, kind) {
 }
 
 function shareSectionEnabled(def, link, key) {
+  if (def?.key === "preacher" && key === "personal") {
+    if (link?.sections?.personal !== true) return false;
+    if (link.personalConfirmed === true) return true;
+    // Preserve accurate visibility for an already-published link without
+    // treating an inherited legacy default on an unshared/revoked sermon as consent.
+    return Boolean(link.token && !link.revoked);
+  }
   if (link?.sections && Object.prototype.hasOwnProperty.call(link.sections, key)) {
     return Boolean(link.sections[key]);
   }
@@ -8977,53 +9014,86 @@ function shareReady() {
 
 async function pushSharedView(sermon, kind, options = {}) {
   const link = shareLink(sermon, kind);
-  const token = options.token || link.token;
+  const isCreate = Boolean(options.create);
+  const token = isCreate ? options.token : link.token;
   if (!token) return false;
+  if (!isCreate && link.revoked) return false;
+  if (options.background && shareOp(sermon.id, kind)) return false;
   if (!shareReady()) {
-    showBanner("Sign in and sync this sermon to create live share links.");
+    if (!options.background) showBanner("Sign in and sync this sermon to create live share links.");
     return false;
   }
   const originUserId = ui.auth.user.id;
   const originSermonId = sermon.id;
+  const expectedVersion = options.expectedVersion ?? shareVersion(originSermonId, kind);
   const payload = buildSharePayload(sermon, kind);
   if (options.currentSection) payload.currentSection = options.currentSection;
+  const now = new Date().toISOString();
   try {
-    const { error } = await ui.auth.client.from("preach_flow_shared_views").upsert(
-      {
-        token,
-        user_id: originUserId,
-        sermon_id: originSermonId,
-        kind,
-        payload,
-        revoked: false,
-        expires_at: link.expiresAt || null,
-        updated_at: new Date().toISOString(),
-      },
-      { onConflict: "token" },
-    );
-    if (error) {
-      showBanner(`Share update failed: ${error.message || "server rejected the request"}`);
-      return false;
+    if (isCreate) {
+      const { error } = await ui.auth.client.from("preach_flow_shared_views").upsert(
+        {
+          token,
+          user_id: originUserId,
+          sermon_id: originSermonId,
+          kind,
+          payload,
+          revoked: false,
+          expires_at: link.expiresAt || null,
+          updated_at: now,
+        },
+        { onConflict: "token" },
+      );
+      if (error) {
+        if (!options.background) showBanner(`Share update failed: ${error.message || "server rejected the request"}`);
+        return false;
+      }
+    } else {
+      // Updates to an existing link must never reactivate a revoked token.
+      const query = ui.auth.client
+        .from("preach_flow_shared_views")
+        .update({
+          payload,
+          expires_at: link.expiresAt || null,
+          updated_at: now,
+        })
+        .eq("token", token)
+        .eq("user_id", originUserId)
+        .eq("revoked", false);
+      const result = typeof query.select === "function" ? await query.select("token") : await query;
+      if (result?.error) {
+        if (!options.background) showBanner(`Share update failed: ${result.error.message || "server rejected the request"}`);
+        return false;
+      }
+      if (Array.isArray(result?.data) && result.data.length === 0) {
+        if (!options.background) showBanner("This link is no longer active on the server. Create a new link instead.");
+        return false;
+      }
     }
   } catch {
-    showBanner("Share update failed - check your connection and try again.");
+    if (!options.background) showBanner("Share update failed - check your connection and try again.");
     return false;
   }
   if (ui.auth.user?.id !== originUserId) return false;
+  if (shareVersion(originSermonId, kind) !== expectedVersion) return false;
   const currentSermon = state.sermons.find((item) => item.id === originSermonId);
   if (!currentSermon) return false;
   const currentLink = shareLink(currentSermon, kind);
-  currentLink.token = token;
-  if (options.createdAt) currentLink.createdAt = options.createdAt;
-  currentLink.updatedAt = new Date().toISOString();
+  if (!isCreate && (currentLink.revoked || currentLink.token !== token)) return false;
+  if (isCreate) {
+    currentLink.token = token;
+    currentLink.revoked = false;
+    if (options.createdAt) currentLink.createdAt = options.createdAt;
+  }
+  currentLink.updatedAt = now;
   currentLink.dirty = false;
-  currentLink.revoked = false;
   saveState();
   return true;
 }
 
 async function revokeSharedView(sermon, kind) {
   const link = shareLink(sermon, kind);
+  if (kind === "production") clearFollowLiveTimer();
   if (!link.token) return { ok: true, message: "No live link to revoke." };
   if (!shareReady()) {
     return { ok: false, message: "Sign in to revoke this live link on the server. The existing link may still be active." };
@@ -9031,6 +9101,8 @@ async function revokeSharedView(sermon, kind) {
   const originUserId = ui.auth.user.id;
   const originSermonId = sermon.id;
   const token = link.token;
+  // Invalidate any pending or in-flight background updates for this link immediately.
+  bumpShareVersion(originSermonId, kind);
   try {
     const query = ui.auth.client
       .from("preach_flow_shared_views")
@@ -9196,16 +9268,36 @@ function renderSharingCenter(active) {
 function renderShareCard(active, def) {
   const link = shareLink(active, def.key);
   const status = link.revoked ? "Revoked" : link.token ? "Public - anyone with the link" : "Unshared";
-  const revoking = ui.shareRevoking === `${active.id}:${def.key}`;
+  const busyOp = shareOp(active.id, def.key);
+  const isBusy = Boolean(busyOp);
+  const isLive = Boolean(link.token && !link.revoked);
   const preacherNotes = def.key === "preacher" ? sermonPersonalNotes(active, "manuscript") : [];
   const personalIncluded = def.key === "preacher" && shareSectionEnabled(def, link, "personal");
+  const showPublishedPersonalWarning = def.key === "preacher" && isLive && personalIncluded;
+  const legacyPersonal = showPublishedPersonalWarning && link.personalConfirmed !== true;
   return `
     <div class="pf-share-card">
       <div class="pf-delivery-head">
         <strong>${escapeHtml(def.label)}</strong>
-        <span class="pf-lib-badge ${link.token && !link.revoked ? "done" : ""}">${status}</span>
+        <span class="pf-lib-badge ${isLive ? "done" : ""}">${status}</span>
       </div>
       <p class="pf-tool-card-desc" style="margin:4px 0 10px;">${escapeHtml(def.desc)}</p>
+      ${
+        showPublishedPersonalWarning
+          ? `<div class="flow-alert" data-preacher-legacy-warning style="margin:0 0 12px;">
+              <p style="margin:0 0 8px;">${
+                legacyPersonal
+                  ? `<strong>Heads up:</strong> This published Preacher Link is configured to include personal preaching notes from an earlier default. Existing links are not changed automatically - review what is shared, update without personal notes, or revoke it.`
+                  : `<strong>Personal notes enabled:</strong> This published Preacher Link is configured to include personal preaching notes.`
+              }</p>
+              <div class="pf-delivery-actions" style="margin-top:0;">
+                <button class="pf-btn pf-btn-ghost" data-action="share-preview" data-kind="${attr(def.key)}">Preview</button>
+                <button class="pf-btn" data-action="share-exclude-personal" data-kind="${attr(def.key)}" ${isBusy ? "disabled" : ""}>${busyOp === "update" ? "Updating…" : "Exclude personal notes & update"}</button>
+                <button class="pf-btn pf-btn-ghost pf-lib-delete" data-action="share-revoke" data-kind="${attr(def.key)}" ${isBusy ? "disabled" : ""}>${busyOp === "revoke" ? "Revoking…" : "Revoke"}</button>
+              </div>
+            </div>`
+          : ""
+      }
       <details class="pf-share-fold">
         <summary>What this link includes</summary>
         <div class="pf-share-sections">
@@ -9213,7 +9305,7 @@ function renderShareCard(active, def) {
             .map(
               ([key, label]) => `
                 <label class="pf-toggle-row" style="margin-top:0;">
-                  <input type="checkbox" data-action="share-section" data-kind="${attr(def.key)}" data-key="${attr(key)}" ${shareSectionEnabled(def, link, key) ? "checked" : ""} />
+                  <input type="checkbox" data-action="share-section" data-kind="${attr(def.key)}" data-key="${attr(key)}" ${shareSectionEnabled(def, link, key) ? "checked" : ""} ${isBusy ? "disabled" : ""} />
                   <span>${escapeHtml(label)}</span>
                 </label>
               `,
@@ -9241,19 +9333,19 @@ function renderShareCard(active, def) {
       </details>
       <div class="pf-share-meta">
         <label class="pf-label" style="display:flex;align-items:center;gap:8px;">Expires
-          <input class="pf-input" type="date" style="width:auto;padding:6px 10px;" data-action="share-expires" data-kind="${attr(def.key)}" value="${attr((link.expiresAt || "").slice(0, 10))}" />
+          <input class="pf-input" type="date" style="width:auto;padding:6px 10px;" data-action="share-expires" data-kind="${attr(def.key)}" value="${attr((link.expiresAt || "").slice(0, 10))}" ${isBusy ? "disabled" : ""} />
         </label>
         ${link.updatedAt ? `<span class="pf-helper">Updated ${escapeHtml(formatTime(link.updatedAt))}${link.dirty ? " · changes not pushed yet" : ""}</span>` : ""}
       </div>
       <div class="pf-delivery-actions">
         ${
-          link.token && !link.revoked
+          isLive
             ? `
           <button class="pf-btn pf-btn-ghost" data-action="share-copy" data-kind="${attr(def.key)}">Copy link</button>
-          <button class="pf-btn pf-btn-ghost" data-action="share-update" data-kind="${attr(def.key)}" ${revoking ? "disabled" : ""}>Update now</button>
-          <button class="pf-btn pf-btn-ghost" data-action="share-regenerate" data-kind="${attr(def.key)}" ${revoking ? "disabled" : ""}>Regenerate</button>
-          <button class="pf-btn pf-btn-ghost pf-lib-delete" data-action="share-revoke" data-kind="${attr(def.key)}" ${revoking ? "disabled" : ""}>${revoking ? "Revoking…" : "Revoke"}</button>`
-            : `<button class="pf-btn pf-btn-primary" data-action="share-create" data-kind="${attr(def.key)}">Create link</button>`
+          <button class="pf-btn pf-btn-ghost" data-action="share-update" data-kind="${attr(def.key)}" ${isBusy ? "disabled" : ""}>${busyOp === "update" ? "Updating…" : "Update now"}</button>
+          <button class="pf-btn pf-btn-ghost" data-action="share-regenerate" data-kind="${attr(def.key)}" ${isBusy ? "disabled" : ""}>${busyOp === "regenerate" ? "Regenerating…" : "Regenerate"}</button>
+          <button class="pf-btn pf-btn-ghost pf-lib-delete" data-action="share-revoke" data-kind="${attr(def.key)}" ${isBusy ? "disabled" : ""}>${busyOp === "revoke" ? "Revoking…" : "Revoke"}</button>`
+            : `<button class="pf-btn pf-btn-primary" data-action="share-create" data-kind="${attr(def.key)}" ${isBusy ? "disabled" : ""}>${busyOp === "create" ? "Creating…" : "Create link"}</button>`
         }
         <button class="pf-btn pf-btn-ghost" data-action="share-preview" data-kind="${attr(def.key)}">Preview</button>
       </div>
@@ -12150,9 +12242,127 @@ function requestPersonalExport(action, sermon) {
   render();
 }
 
+function renderSharePersonalConfirmModal() {
+  const modal = ui.sharePersonalConfirm;
+  if (!modal) return "";
+  const sermon = state.sermons.find((item) => item.id === modal.sermonId);
+  if (!sermon) return "";
+  const notes = sermonPersonalNotes(sermon, "manuscript");
+  const actionLabel =
+    modal.action === "share-create"
+      ? "Create Preacher Link"
+      : modal.action === "share-regenerate"
+        ? "Regenerate Preacher Link"
+        : "Update Preacher Link";
+  return `
+    <div class="pf-overlay" data-action="share-personal-cancel" data-overlay>
+      <div class="pf-modal" data-stop data-share-personal-confirm style="max-width:540px;">
+        <div class="pf-modal-head">
+          <span class="pf-eyebrow pf-eyebrow-brand">Public Preacher Link · Personal notes</span>
+          <h2 class="pf-modal-title">${escapeHtml(actionLabel)}</h2>
+        </div>
+        <p style="font-size:15px;line-height:1.55;margin:6px 0 10px;">
+          This Preacher Link is set to include <strong>personal preaching notes</strong>. Anyone with the link URL can view what is published. Review these notes before continuing.
+        </p>
+        <div class="pf-privacy-preview">
+          <p class="pf-helper" style="margin:0 0 6px;"><strong>${
+            notes.length
+              ? `Personal ${notes.length === 1 ? "note" : "notes"} that will be published (${notes.length}):`
+              : "No personal note blocks are in this manuscript yet."
+          }</strong></p>
+          ${
+            notes.length
+              ? `<ul class="pf-privacy-preview-list">${notes.map((note) => `<li>${escapeHtml(note)}</li>`).join("")}</ul>`
+              : `<p class="pf-helper" style="margin:0;">If left enabled, personal notes you add later will be included on future updates.</p>`
+          }
+        </div>
+        <label class="pf-toggle-row" style="margin-top:12px;">
+          <input type="checkbox" data-action="share-personal-ack" ${modal.acknowledged ? "checked" : ""} />
+          <span>I have reviewed these personal notes and want to publish them on this public Preacher Link</span>
+        </label>
+        <div class="pf-modal-actions" style="margin-top:16px;flex-wrap:wrap;">
+          <button class="pf-btn pf-btn-ghost" data-action="share-personal-cancel">Cancel</button>
+          <button class="pf-btn" data-action="share-personal-without">Publish without personal notes</button>
+          <button class="pf-btn pf-btn-primary" data-action="share-personal-with" ${modal.acknowledged ? "" : "disabled"}>Publish with personal notes</button>
+        </div>
+      </div>
+    </div>
+  `;
+}
+
+function executeShareAction(action, sermon, kind) {
+  if (!sermon || !kind) return;
+  if (!shareReady() && action !== "share-revoke") {
+    showBanner("Sign in and sync this sermon to create live share links.");
+    return;
+  }
+  const key = shareKey(sermon.id, kind);
+  if (shareOps.has(key)) return;
+  const op =
+    action === "share-create"
+      ? "create"
+      : action === "share-regenerate"
+        ? "regenerate"
+        : action === "share-revoke"
+          ? "revoke"
+          : "update";
+  const opId = genId();
+  shareOps.set(key, { op, opId });
+  if (kind === "production") clearFollowLiveTimer();
+  render();
+
+  (async () => {
+    try {
+      const link = shareLink(sermon, kind);
+      if (action === "share-revoke") {
+        const result = await revokeSharedView(sermon, kind);
+        showBanner(result.message);
+        return;
+      }
+      if (action === "share-exclude-personal" && kind === "preacher") {
+        const prevPersonal = link.sections.personal;
+        const prevConfirmed = link.personalConfirmed;
+        link.sections.personal = false;
+        link.personalConfirmed = false;
+        const ok = await pushSharedView(sermon, kind, { create: false });
+        if (ok) {
+          showBanner("Preacher Link updated without personal notes.");
+        } else {
+          link.sections.personal = prevPersonal;
+          link.personalConfirmed = prevConfirmed;
+        }
+        return;
+      }
+      if (action === "share-regenerate" && link.token && !link.revoked) {
+        const revoked = await revokeSharedView(sermon, kind);
+        if (!revoked.ok) {
+          showBanner(revoked.message);
+          return;
+        }
+      }
+      const isCreate = action === "share-create" || action === "share-regenerate" || !link.token || link.revoked;
+      const candidateToken = isCreate ? shareToken() : link.token;
+      const createdAt = isCreate ? new Date().toISOString() : "";
+      const ok = await pushSharedView(sermon, kind, {
+        create: isCreate,
+        token: candidateToken,
+        createdAt,
+      });
+      if (ok) {
+        copyText(shareUrl(shareLink(sermon, kind)));
+        showBanner("Link is live and copied to your clipboard.");
+      }
+    } finally {
+      if (shareOps.get(key)?.opId === opId) shareOps.delete(key);
+      render();
+    }
+  })();
+}
+
 function closeOverlays() {
   ui.confirmDeleteId = "";
   ui.exportConfirm = null;
+  ui.sharePersonalConfirm = null;
   ui.showAuth = false;
   ui.showOpenAIKey = false;
   ui.showSwitcher = false;
@@ -13277,6 +13487,32 @@ document.addEventListener("click", (event) => {
       downloadText(`${slug(active.passage)}-${resource.key}.md`, `# ${heading}\n\n${text}\n`);
     }
   }
+  if (action === "share-personal-cancel") {
+    ui.sharePersonalConfirm = null;
+    render();
+  }
+  if (action === "share-personal-without" || action === "share-personal-with") {
+    const modal = ui.sharePersonalConfirm;
+    if (!modal) return;
+    if (action === "share-personal-with" && !modal.acknowledged) return;
+    const sermon = state.sermons.find((item) => item.id === modal.sermonId);
+    ui.sharePersonalConfirm = null;
+    if (!sermon) {
+      render();
+      return;
+    }
+    const link = shareLink(sermon, modal.kind);
+    if (action === "share-personal-without") {
+      link.sections.personal = false;
+      link.personalConfirmed = false;
+      saveState();
+    } else {
+      link.sections.personal = true;
+      link.personalConfirmed = true;
+      saveState();
+    }
+    executeShareAction(modal.action, sermon, modal.kind);
+  }
   if (action === "share-create" || action === "share-update" || action === "share-regenerate") {
     const active = getActive();
     if (!active) return;
@@ -13285,35 +13521,25 @@ document.addEventListener("click", (event) => {
       showBanner("Sign in and sync this sermon to create live share links.");
       return;
     }
-    const revokeKey = `${active.id}:${kind}`;
-    if (ui.shareRevoking === revokeKey) return;
+    if (shareOp(active.id, kind)) return;
+    const def = SHARE_KINDS.find((item) => item.key === kind);
     const link = shareLink(active, kind);
-    (async () => {
-      let candidateToken = link.token;
-      let createdAt = "";
-      if (action === "share-regenerate" && link.token && !link.revoked) {
-        ui.shareRevoking = revokeKey;
-        render();
-        const revoked = await revokeSharedView(active, kind);
-        ui.shareRevoking = "";
-        if (!revoked.ok) {
-          showBanner(revoked.message);
-          render();
-          return;
-        }
-        candidateToken = "";
-      }
-      if (!candidateToken || link.revoked) {
-        candidateToken = shareToken();
-        createdAt = new Date().toISOString();
-      }
-      const ok = await pushSharedView(active, kind, { token: candidateToken, createdAt });
-      if (ok) {
-        copyText(shareUrl(shareLink(active, kind)));
-        showBanner("Link is live and copied to your clipboard.");
-      }
+    if (kind === "preacher" && shareSectionEnabled(def, link, "personal")) {
+      ui.sharePersonalConfirm = {
+        action,
+        sermonId: active.id,
+        kind,
+        acknowledged: false,
+      };
       render();
-    })();
+      return;
+    }
+    executeShareAction(action, active, kind);
+  }
+  if (action === "share-exclude-personal") {
+    const active = getActive();
+    if (!active) return;
+    executeShareAction(action, active, target.dataset.kind);
   }
   if (action === "share-copy") {
     const active = getActive();
@@ -13324,16 +13550,7 @@ document.addEventListener("click", (event) => {
   if (action === "share-revoke") {
     const active = getActive();
     if (!active) return;
-    const kind = target.dataset.kind;
-    const revokeKey = `${active.id}:${kind}`;
-    if (ui.shareRevoking === revokeKey) return;
-    ui.shareRevoking = revokeKey;
-    render();
-    revokeSharedView(active, kind).then((result) => {
-      if (ui.shareRevoking === revokeKey) ui.shareRevoking = "";
-      showBanner(result.message);
-      render();
-    });
+    executeShareAction(action, active, target.dataset.kind);
   }
   if (action === "share-preview") {
     const active = getActive();
@@ -13772,11 +13989,23 @@ document.addEventListener("change", (event) => {
     ui.exportConfirm.includePersonal = target.checked;
     render();
   }
+  if (action === "share-personal-ack" && ui.sharePersonalConfirm) {
+    ui.sharePersonalConfirm.acknowledged = target.checked;
+    render();
+  }
   if (action === "share-section") {
     const active = getActive();
     if (!active) return;
-    const link = shareLink(active, target.dataset.kind);
+    const kind = target.dataset.kind;
+    if (shareOp(active.id, kind)) return;
+    const link = shareLink(active, kind);
     link.sections[target.dataset.key] = target.checked;
+    if (kind === "preacher" && target.dataset.key === "personal") {
+      link.personalConfirmed = Boolean(target.checked);
+    }
+    if (kind === "production" && target.dataset.key === "live" && !target.checked) {
+      clearFollowLiveTimer();
+    }
     link.dirty = Boolean(link.token);
     saveState();
     render();
@@ -13784,7 +14013,9 @@ document.addEventListener("change", (event) => {
   if (action === "share-expires") {
     const active = getActive();
     if (!active) return;
-    const link = shareLink(active, target.dataset.kind);
+    const kind = target.dataset.kind;
+    if (shareOp(active.id, kind)) return;
+    const link = shareLink(active, kind);
     link.expiresAt = target.value ? `${target.value}T23:59:59Z` : "";
     link.dirty = Boolean(link.token);
     saveState();
@@ -14073,8 +14304,6 @@ function togglePracticeTimer() {
   render();
 }
 
-let followLiveTimer = null;
-
 function pulpitStep(delta) {
   const active = getActive();
   if (!active) return;
@@ -14093,9 +14322,25 @@ function pulpitStep(delta) {
   // Follow-live: if the production link opted in, quietly push the section.
   const production = active.shareLinks?.production;
   if (ui.pulpit.mode === "live" && production?.token && !production.revoked && production.sections?.live && shareReady()) {
-    clearTimeout(followLiveTimer);
+    const originUserId = ui.auth.user?.id || null;
+    const originSermonId = active.id;
+    const originToken = production.token;
+    const originVersion = shareVersion(originSermonId, "production");
+    const sectionTitle = sections[next]?.title || `Section ${next + 1}`;
+    clearFollowLiveTimer();
     followLiveTimer = setTimeout(() => {
-      pushSharedView(active, "production", { currentSection: sections[next]?.title || `Section ${next + 1}` });
+      followLiveTimer = null;
+      if ((ui.auth.user?.id || null) !== originUserId) return;
+      if (shareVersion(originSermonId, "production") !== originVersion) return;
+      if (shareOp(originSermonId, "production")) return;
+      const target = state.sermons.find((item) => item.id === originSermonId);
+      const liveLink = target?.shareLinks?.production;
+      if (!liveLink || liveLink.revoked || liveLink.token !== originToken || !liveLink.sections?.live) return;
+      pushSharedView(target, "production", {
+        background: true,
+        currentSection: sectionTitle,
+        expectedVersion: originVersion,
+      });
     }, 1500);
   }
   render();
