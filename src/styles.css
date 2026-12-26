@@ -3369,7 +3369,6 @@ p {
   .pf-pulpit-timing + .pf-word-count { display: none; }
 }
 @media (max-width: 1020px) {
-  .pf-pulpit-nav .pf-pulpit-seg { display: none; }
   .pf-pulpit-header { grid-template-columns: minmax(0, 1fr) auto auto; }
   .pf-pulpit-header .pf-pulpit-id { display: none; }
   .pf-pulpit-header .pf-pulpit-identity { min-width: max-content; }
@@ -3390,7 +3389,10 @@ p {
   .pf-pulpit-zone { display: none; }
   .pf-pulpit-nav .pf-pulpit-btn span { display: none; }
   .pf-pulpit-nav, .pf-pulpit-timing { gap: 4px; }
-  .pf-pulpit-nav .pf-pulpit-seg { display: flex; margin-left: 4px; }
+  .pf-pulpit-nav .pf-pulpit-seg { margin-left: 4px; }
+}
+/* Leave room for wide system fonts and the projected end time on tablets. */
+@media (max-width: 1180px) {
   .pf-pulpit .pf-run-toggle { display: inline-flex; background: transparent; padding: 4px; }
   .pf-run-actions { display: none; }
   .pf-run-actions.open {
@@ -3436,13 +3438,17 @@ p {
   .pf-pulpit-header .pf-pulpit-id { display: none; }
   .pf-pulpit-aids button, .pf-pulpit .pf-optional { padding-inline: 6px; }
 }
+@media (max-width: 389px) {
+  .pf-pulpit .pf-pulpit-start { min-width: 60px; font-size: 13px; padding-inline: 5px; }
+  .pf-pulpit-time { margin-right: 3px; }
+  .pf-pulpit .pf-pulpit-aids button { padding-inline: 4px; }
+}
 @media (max-width: 374px) {
   .pf-pulpit-header, .pf-pulpit-bar.bottom, .pf-recall .pf-pulpit-bar { padding-inline: 4px; }
-  .pf-pulpit .pf-pulpit-aids button, .pf-pulpit .pf-optional { font-size: 12px; padding-inline: 5px; }
+  .pf-pulpit .pf-pulpit-aids button, .pf-pulpit .pf-optional { font-size: 12px; }
   .pf-pulpit-time { margin: 0; }
   .pf-pulpit-time .flow-pace { display: none; }
   .pf-pulpit-timer { font-size: 17px; }
-  .pf-pulpit .pf-pulpit-start { min-width: 60px; font-size: 13px; padding-inline: 5px; }
   .pf-pulpit-count { min-width: 34px; font-size: 12px; }
 }
 @media (max-height: 500px) {
@@ -3451,6 +3457,12 @@ p {
   .pf-pulpit-header .pf-pulpit-id { display: none; }
   .pf-pulpit-aids button, .pf-pulpit .pf-optional { font-size: 13px; padding-inline: 6px; }
   .pf-pulpit-settings { top: calc(49px + env(safe-area-inset-top)); }
+}
+@media (max-width: 350px) {
+  .pf-pulpit .pf-optional { width: 64px; white-space: normal; text-wrap: balance; padding-inline: 3px; }
+  .pf-pulpit-count { word-spacing: -.25em; }
+  .pf-pulpit .pf-pulpit-start { font-size: 12px; padding-inline: 3px; }
+  .pf-pulpit-time .limit { font-size: 16px; padding-inline: .15em; }
 }
 @media (min-width: 720px) and (max-height: 500px) {
   .pf-pulpit-header {
