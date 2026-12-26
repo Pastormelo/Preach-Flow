@@ -52,6 +52,7 @@ try{
   assert.doesNotMatch(await $("body").innerText(),/extra example|Confidential/);
   assert.match(await $("body").innerText(),/Final application/);await check("tablet-pulpit");
   await act("pulpit-exit");await view("editor");
+  await $('[data-editor-menu="export"]').click();
   const [doc]=await Promise.all([p.waitForEvent("download"),act("editor-export-doc")]);
   const data=await readFile(await doc.path(),"utf8");
   assert.doesNotMatch(data,/Confidential/);assert.match(data,/Final application/);
