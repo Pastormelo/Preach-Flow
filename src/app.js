@@ -1506,6 +1506,7 @@ function refreshResults(key, template) {
 
 // A short detour to look something up shouldn't lose the sermon or its scroll position.
 let sermonReturn = null;
+let writingReturn = null;
 const sermonDetours = new Set(["library", "journal", "profile", "pulpit", "practice"]);
 
 function returnToSermonButton(active) {
@@ -1530,6 +1531,10 @@ function render() {
   bindPulpit(active);
   const pageKey = ui.showNew ? "new" : state.view + (SERMON_VIEWS.has(state.view) ? ":" + active?.id : "");
   const changedPage = app.dataset.screen && app.dataset.screen !== pageKey;
+  if (changedPage || !sameWritingVisit(active)) writingReturn = null;
+  const openWritingPanels = writingReturn
+    ? ["[data-report]", "[data-craft]"].filter(selector => app.querySelector(selector)?.open)
+    : [];
   if (!active || !sermonDetours.has(state.view) || ui.showNew ||
       (sermonReturn && (sermonReturn.sermonId !== active.id || sermonReturn.user !== ui.auth.user?.id))) {
     sermonReturn = null;
@@ -1616,6 +1621,10 @@ function render() {
   `;
   restoreFocus(focus);
   restoreScrolls();
+  if (writingReturn) {
+    for (const selector of openWritingPanels) app.querySelector(selector).open = true;
+    showWritingReturn();
+  }
   const more = app.querySelector("[data-debrief]");
   if (more && more.dataset.debrief === expandedDebrief) more.open = true;
   const fresh=app.querySelector(".flow-shell");
@@ -1677,7 +1686,7 @@ function captureFocus() {
   const element = document.activeElement;
   if (!element || !element.dataset?.action) return null;
   if (element.dataset.action === "phase-editor") {
-    if (ui.reader.show || ui.scripture.show || pendingCaretBlock >= 0) return null;
+    if (ui.reader.show || ui.scripture.show || ui.exportConfirm || pendingCaretBlock >= 0) return null;
     const writing = writingPlace();
     return writing ? { writing } : null;
   }
@@ -3861,8 +3870,31 @@ function renderEditorPage(active) {
   `;
 }
 
-// Jump to the existing coaching panel without starting a review or rebuilding
-// the manuscript. The return point lives only as long as this Editor page.
+// A sync can replace the sermon object without changing the manuscript.
+// Keep the return point only for the same account, sermon and exact draft.
+function sameWritingVisit(active) {
+  return writingReturn && state.view === "editor" && active && active.id === writingReturn.id &&
+    ui.auth.user?.id === writingReturn.user && active.notes.manuscript === writingReturn.draft;
+}
+
+function showWritingReturn() {
+  const back = app.querySelector(".back-to-writing");
+  app.querySelector(writingReturn.panel).before(back);
+  back.hidden = false;
+  back.onclick = () => {
+    const sermon = getActive();
+    if (sameWritingVisit(sermon)) {
+      const { place, y } = writingReturn;
+      if (place) restoreWritingPlace({ ...place, sermon });
+      else app.querySelector(".pf-doc-canvas")?.focus({preventScroll:true});
+      window.scrollTo(0, y);
+    }
+    back.hidden = true;
+    writingReturn = null;
+  };
+  return back;
+}
+
 function openWritingPanel(action) {
   const fromEditor = state.view === "editor";
   if (!fromEditor) {
@@ -3870,27 +3902,25 @@ function openWritingPanel(action) {
     closeOverlays();
     render();
   }
-  const panel = app.querySelector(action === "open-skill" ? "[data-craft]" : "[data-report]");
+  const selector = action === "open-skill" ? "[data-craft]" : "[data-report]";
+  const panel = app.querySelector(selector);
   if (!panel) return;
-  const back = app.querySelector(".back-to-writing");
+  let destination = panel;
   if (fromEditor) {
     closeNavMenus();
-    if (back.hidden) {
-      const place = writingPlace();
-      const y = window.scrollY;
-      back.onclick = () => {
-        back.hidden = true;
-        if (place) restoreWritingPlace(place);
-        else app.querySelector(".pf-doc-canvas")?.focus({preventScroll:true});
-        window.scrollTo(0, y);
+    const sermon = getActive();
+    if (!sameWritingVisit(sermon)) {
+      writingReturn = {
+        id:sermon.id, user:ui.auth.user?.id, draft:sermon.notes.manuscript,
+        place:writingPlace(), y:window.scrollY
       };
     }
-    panel.before(back);
-    back.hidden = false;
+    writingReturn.panel = selector;
+    destination = showWritingReturn();
   }
   panel.open = true;
   panel.querySelector("summary").focus({preventScroll:true});
-  (fromEditor ? back : panel).scrollIntoView({block:"start"});
+  destination.scrollIntoView({block:"start"});
 }
 
 // Live word count / estimate in the editor's stat bar without re-rendering.
@@ -5976,7 +6006,7 @@ function renderWriterCard(active, phase) {
       <div
         class="pf-editor pf-scroll"
         contenteditable="true"
-        spellcheck="false"
+        spellcheck="true"
         data-action="phase-editor"
         data-phase="manuscript"
         data-work-phase="${attr(phase.id)}"
@@ -12716,11 +12746,19 @@ function requestPersonalExport(action, sermon) {
   ui.exportConfirm = {
     action,
     sermonId: sermon.id,
+    place: isManuscript && state.view === "editor" ? writingPlace() : null,
     label: labels[action] || "Export sermon",
     notes,
     includePersonal: false,
   };
   render();
+}
+
+function cancelPersonalExport() {
+  const place = ui.exportConfirm?.place;
+  ui.exportConfirm = null;
+  render();
+  if (place && state.view === "editor") restoreWritingPlace(place);
 }
 
 function renderSharePersonalConfirmModal() {
@@ -12873,6 +12911,7 @@ function dismissPulpitPanel() {
 
 document.addEventListener("keydown", (event) => {
   if (event.key === "Escape") {
+    if (ui.exportConfirm) return cancelPersonalExport();
     if (ui.pulpit.panel) {
       dismissPulpitPanel()?.focus({ preventScroll: true });
       return;
@@ -12924,6 +12963,7 @@ document.addEventListener("click", (event) => {
   // Backdrop click on a modal overlay closes it.
   const overlay = event.target.closest("[data-overlay]");
   if (overlay && !event.target.closest("[data-stop]")) {
+    if (overlay.dataset.action === "export-confirm-cancel") return cancelPersonalExport();
     closeOverlays();
     render();
     return;
@@ -13615,10 +13655,7 @@ document.addEventListener("click", (event) => {
     ui.confirmDeleteId = "";
     render();
   }
-  if (action === "export-confirm-cancel") {
-    ui.exportConfirm = null;
-    render();
-  }
+  if (action === "export-confirm-cancel") return cancelPersonalExport();
   if (action === "export-confirm-run") {
     const modal = ui.exportConfirm;
     ui.exportConfirm = null;

@@ -8206,6 +8206,10 @@ body {
 @media(max-width:599px) {
   .writing-tools .format-wide {display:none}
   .writing-tools .style-options.format-compact {display:grid}
+  /* Prep centers three tools. Anchor its menu to the whole toolbar so
+     the card's rounded edges cannot clip the right column. */
+  .pf-writer-card .writing-tools .pf-tool-menu-wrap {position:static}
+  .pf-writer-card .writing-tools #writing-style {inset-inline:0;margin-inline:auto;width:min(306px,100% - 12px)}
 }
 @media(max-width:374px) {
   #app[data-screen^="editor:"] .pf-topbar .pf-brand-text {display:none}
