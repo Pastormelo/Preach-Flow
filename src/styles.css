@@ -8165,3 +8165,6 @@ body {
 .report-card blockquote {margin:16px 0;padding-inline-start:16px;border-inline-start:3px solid var(--pf-acc);font-size:1.12rem;line-height:1.55}
 .report-map {white-space:pre-wrap;max-height:40vh;overflow:auto}
 [data-report-status]:not(:empty) {margin:10px 0;font-weight:600;scroll-margin:100px}
+.pf-privacy-preview {margin:10px 0 4px;padding:12px 14px;background:var(--pf-sunk);border:1px solid var(--pf-line);border-radius:8px;max-height:14rem;overflow:auto}
+.pf-privacy-preview-list {margin:0;padding-inline-start:18px;font-size:14px;line-height:1.5;overflow-wrap:anywhere}
+.pf-privacy-preview-list li + li {margin-top:6px}

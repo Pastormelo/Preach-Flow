@@ -31,4 +31,5 @@ jobs:
           curl -fsS --retry 5 --retry-connrefused http://127.0.0.1:4173/app > /dev/null
           node scripts/phone.drive.mjs
           node scripts/focus.drive.mjs
+          node scripts/phase1.drive.mjs
           npm test
