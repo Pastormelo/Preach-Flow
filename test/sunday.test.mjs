@@ -1,11 +1,14 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import handler from "../api/sunday.js";
+import captions from "../api/_sundayCaptions.js";
 const { sunday, run, youtubeId, validate, discover } = handler.internals;
 const env = {
   PREACHFLOW_COACH_USER_ID: "12345678-1234-1234-1234-123456789012",
   SUPABASE_URL: "https://db.invalid", SUPABASE_ANON_KEY: "anon", SUPABASE_SERVICE_ROLE_KEY: "server-only",
   PCO_APP_ID: "pco", PCO_SECRET: "secret", PCO_CHANNEL_ID: "11", PCO_SPEAKER_ID: "21", PCO_SPEAKER_TYPE: "Person",
+  YOUTUBE_CLIENT_ID: "yt-client", YOUTUBE_CLIENT_SECRET: "yt-secret", YOUTUBE_REFRESH_TOKEN: "yt-refresh",
+  YOUTUBE_CHANNEL_ID: "UC0123456789012345678901",
   SUNDAY_COACH_ENABLED: "true", CRON_SECRET: "scheduled", GEMINI_API_KEY: "video", SERMON_VIDEO_MODEL: "fixture"
 };
 const now = Date.now();
@@ -14,11 +17,26 @@ const ep = { type: "Episode", id: "120", attributes: {
   library_video_url: "https://youtu.be/ABCDE_12345?feature=shared", description: "do not transmit"
 } };
 const report = { usable: true, skill: "Conclusion", exercise: "Rehearse the ending.", question: "What will they remember?",
-  strength: { seconds: 90, quote: "Listen closely.", feedback: "Clear focus." },
-  growth: { seconds: 870, quote: "Finally", feedback: "Connect the ideas." } };
+  strength: { seconds: 90, quote: "When the sun sets tonight the door will still be open.", feedback: "Clear focus." },
+  growth: { seconds: 870, quote: "Where will this promise take you on Monday morning?", feedback: "Connect the ideas." } };
+const contextQuote = "Take a meal to the neighbor across the street";
+const verdict = {decision: "revised", contextQuote, exercise: report.exercise, question: report.question,
+  strength: { quote: report.strength.quote, feedback: "Checked strength." },
+  growth: { quote: report.growth.quote, feedback: "You did give an example. Name the cost." }};
+const srt = [
+  "1\n00:00:00,000 --> 00:00:03,500\nBefore we start, here is the reading.",
+  "2\n00:00:20,920 --> 00:00:23,000\nWhen the sun sets tonight",
+  "3\n00:00:23,000 --> 00:00:25,000\nthe door will still be open.",
+  "4\n00:01:10,000 --> 00:01:14,000\n" + report.growth.quote,
+  "5\n00:02:01,000 --> 00:02:05,000\n" + contextQuote,
+  "6\n00:02:10,000 --> 00:02:13,000\nThis last phrase stays out of storage."
+].join("\r\n\r\n");
+const channel = {channelId:env.YOUTUBE_CHANNEL_ID, liveBroadcastContent:"none"};
+const track = { videoId:"ABCDE_12345", isDraft:false, status:"serving", language:"en-US", trackKind:"ASR" };
 const json = o => new Response(JSON.stringify(o));
-function fixture(t, { episodes = [ep], type = "Person", speakers = 1, result = report, user = "other" } = {}) {
-  const state = { rows: [], analyses: 0, calls: [] };
+function fixture(t, { episodes = [ep], type = "Person", speakers = 1, result = report, user = "other", checked = verdict, captions = srt,
+  video = channel, privacy = "public", tracks = [{id:"auto",snippet:track}] } = {}) {
+  const state = { rows: [], analyses: 0, checks: 0, calls: [] };
   t.mock.method(globalThis, "fetch", async (url, options) => {
     const u = new URL(url);
     state.calls.push(u.pathname);
@@ -33,7 +51,35 @@ function fixture(t, { episodes = [ep], type = "Person", speakers = 1, result = r
       return json({ data: Array(speakers).fill({ relationships: { speaker: { data: {type: "Speaker", id} } } }),
         included: [{type: "Speaker", id, attributes: {speaker_type:type}}] });
     }
+    if (u.hostname === "oauth2.googleapis.com") {
+      assert.equal(options.body.get("refresh_token"),"yt-refresh");
+      assert.equal(options.redirect,"error");
+      return json({access_token:"yt-access"});
+    }
+    if (u.hostname === "youtube.googleapis.com") {
+      assert.equal(options.headers.Authorization,"Bearer yt-access");
+      assert.equal(options.redirect, "error");
+      if (u.pathname.endsWith("/videos")) {
+        assert.equal(u.searchParams.get("id"), "ABCDE_12345");
+        return json({items:[{id:"ABCDE_12345",snippet:video, status:{privacyStatus:privacy},contentDetails:{duration:"PT2M14S"}}]});
+      }
+      if (u.pathname.endsWith("/captions")) {
+        assert.equal(u.searchParams.get("videoId"), "ABCDE_12345");
+        return json({items:tracks});
+      }
+      assert.equal(u.searchParams.get("tfmt"),"srt");
+      return new Response(captions);
+    }
     if (u.hostname === "generativelanguage.googleapis.com") {
+      assert.ok(!/yt-refresh|yt-secret|yt-access|server-only|do not transmit|Sunday \| Speaker/.test(options.body));
+      const payload = JSON.parse(options.body);
+      if (!payload.contents[0].parts[0].fileData) {
+        state.checks++;
+        assert.ok(options.body.includes("This last phrase"));
+        assert.ok(!options.body.includes('"seconds"'));
+        assert.deepEqual(payload.generationConfig.responseJsonSchema.required, ["decision"]);
+        return json({candidates:[{finishReason:"STOP",content:{parts:[{text:JSON.stringify(checked)}]}}]});
+      }
       state.analyses++;
       assert.ok(!/do not transmit|server-only|Sunday \| Speaker/.test(options.body));
       const {contents, generationConfig} = JSON.parse(options.body);
@@ -117,9 +163,18 @@ test("overlapping runs produce one private review without copying the manuscript
   assert.deepEqual(results.sort(),["ready","skipped"]);
   assert.equal(await run(env,now+1000),"skipped");
   assert.equal(s.analyses,1);
+  assert.equal(s.checks,1);
+  const saved = s.rows[0].report;
+  assert.equal(saved.strength.seconds,20);
+  assert.equal(saved.growth.seconds,70);
+  assert.equal(saved.evidence.context.seconds,121);
+  assert.equal(saved.growth.feedback,verdict.growth.feedback);
+  assert.ok(!JSON.stringify(saved).includes("This last phrase"));
+  saved.pilotReview = {original:{raw:"private draft"}};
   assert.equal(s.rows[0].lease_id,null);
   const read = await call({"x-preachflow-auth":"session"});
   assert.equal(read.data.reports[0].report.exercise,report.exercise);
+  assert.ok(!JSON.stringify(read.data).includes("private draft"));
 });
 test("unavailable video never becomes coaching, retries are delayed and bounded",async t=>{
   const s=fixture(t,{result:{usable:false}});
@@ -138,12 +193,12 @@ test("reject missing evidence, invented categories and invalid timestamps",()=>{
 });
 
 test("minor response drift keeps the complete quote and needs no second analysis", async t => {
-  const quote = "a".repeat(221);
+  const quote = report.strength.quote + " " + "a".repeat(221 - report.strength.quote.length - 1);
   const s = fixture(t, {result: {...report, strength: { ...report.strength, quote: "  " + quote + " ",
     feedback: "b".repeat(555) }, question: " ".repeat(300) + "Why?" }});
   assert.equal(await run(env,now),"ready");
-  assert.equal(s.rows[0].report.strength.quote, quote);
-  assert.equal(s.rows[0].report.question, "Why?");
+  assert.equal(s.rows[0].report.strength.quote, report.strength.quote.slice(0,-1));
+  assert.equal(s.rows[0].report.question, verdict.question);
   assert.equal(await run(env,now+86400000),"skipped");
   assert.equal(s.analyses,1);
 });
@@ -161,4 +216,80 @@ test("diagnostics log the failing stage and code without private data", async t 
   t.mock.method(globalThis,"fetch",async()=>new Response("secret sermon title",{status:403}));
   assert.equal((await call({authorization:"Bearer scheduled"})).code,503);
   assert.deepEqual(logs,[["[sunday]","publishing",403],["[sunday]","handler","unavailable"]]);
+});
+
+test("analysis requires caption access even when video access is configured",async t=>{
+  const s=fixture(t);
+  const res=await call({authorization:"Bearer scheduled"},{...env,SUNDAY_COACH_ANALYZE:"true",YOUTUBE_REFRESH_TOKEN:""});
+  assert.equal(res.code,503);
+  assert.equal(s.calls.length,0);
+});
+
+test("prefer a serving English standard track over ASR", async t=>{
+  const s=fixture(t,{tracks:[{id:"auto",snippet:track},{id:"manual",snippet:{...track,trackKind:"standard"}}]});
+  assert.equal(await run(env,now),"ready");
+  assert.ok(s.calls.includes("/youtube/v3/captions/manual"));
+  assert.equal(s.rows[0].report.evidence.kind,"standard");
+});
+
+for (const [name, options] of Object.entries({
+  private:{privacy:"private"}, unlisted:{privacy:"unlisted"}, live:{video:{...channel,liveBroadcastContent:"live"}},
+  channel:{video:{...channel,channelId:"other"}}, absent:{tracks:[]},
+  draft:{tracks:[{id:"draft",snippet:{...track,isDraft:true}}]},
+  mismatched:{tracks:[{id:"wrong",snippet:{...track,videoId:"OTHER_12345"}}]},
+  badTime:{captions:srt.replace("00:02:13","00:12:13")}, invalid:{captions:"Bad captions"}
+})) {
+  test("no AI call for unavailable captions or ineligible video: "+name,async t=>{
+    const s=fixture(t,options);
+    assert.equal(await run(env,now),"waiting");
+    assert.equal(s.analyses+s.checks,0);
+    assert.equal(s.rows[0].report,undefined);
+  });
+}
+
+for (const [name, options] of Object.entries({
+  withheld:{checked:{decision:"withhold"}},
+  missingContext:{checked:{...verdict,contextQuote:"This context sentence never appears in the recording"}},
+  reused:{checked:{...verdict,contextQuote:report.growth.quote}},
+  wrongAnchor:{checked:{...verdict,strength:verdict.growth}},
+  invented:{captions:srt.replace("sun sets","morning arrives")},
+  repeated:{captions:srt.replace("Before we start, here is the reading.",report.growth.quote)},
+  gap:{captions:srt.replace("00:00:23,000 --> 00:00:25","00:00:30,000 --> 00:00:34")},
+  short:{checked:{...verdict,growth:{...verdict.growth,quote:"Monday morning"}}}
+})) {
+  test("unreliable review never reaches the report: "+name, async t=>{
+    const s=fixture(t,options);
+    assert.equal(await run(env,now),"waiting");
+    assert.equal(s.analyses,1);
+    assert.equal(s.checks,1);
+    assert.equal(s.rows[0].report,undefined);
+    assert.equal(s.rows[0].lease_id,null);
+    assert.equal(await run(env,now+1000),"skipped");
+  });
+}
+
+test("matches across cue boundaries and recovers both pilot time offsets without guessing", async () => {
+  const { parseSrt, verifyMoments } = captions;
+  const entries = Array.from({length:22},(_,i)=>[i*100,"A different part of the talk."]);
+  entries.push([1093,"When the sun sets tonight"],[1096,"the door will still be open."],
+    [1948,report.growth.quote],[2056,contextQuote]);
+  const stamp = t => new Date(t*1000).toISOString().slice(11,23).replace(".",",");
+  const text = entries.sort(([a],[b])=>a-b).map(([at,words],i)=>
+    [i+1,stamp(at)+" --> "+stamp(at+2),words].join("\n")).join("\n\n");
+  const transcript = {cues:parseSrt(text,2105)};
+  const firstPass = {strength:{...report.strength, seconds:1814,quote:report.strength.quote+" An extra word."},
+    growth:{...report.growth,seconds:2333}};
+  assert.throws(()=>verifyMoments(transcript,firstPass,{...verdict,strength:firstPass.strength}));
+  const matched = verifyMoments(transcript,firstPass,verdict);
+  assert.deepEqual([matched.strength.seconds,matched.growth.seconds,matched.context.seconds],[1093,1948,2056]);
+  assert.throws(()=>verifyMoments(transcript,firstPass,{...verdict,contextQuote:report.strength.quote}));
+});
+
+test("no rejected video draft is returned when the independent check fails",async t=>{
+  const s=fixture(t,{checked:null,user:env.PREACHFLOW_COACH_USER_ID});
+  assert.equal(await run(env,now),"waiting");
+  const {data}=await call({"x-preachflow-auth":"session"});
+  assert.equal(data.reports[0].report,undefined);
+  assert.equal(JSON.stringify(data).includes(report.strength.quote),false);
+  assert.equal(s.checks,1);
 });

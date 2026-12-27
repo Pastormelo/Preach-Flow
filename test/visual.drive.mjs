@@ -642,6 +642,7 @@ const sundayFixture = {
   title: "Hope <img> | Pastor | 12.20.2026", published_at: "2026-12-20T14:09:00Z",
   status: "ready", video_id: "v1dEo123456",
   report: { skill: "Transitions", exercise: "Practice the bridge.", question: "What connects these ideas?",
+    evidence: {version:1, kind:"ASR", context:{seconds:4550,quote:"A second example <img> from this message"}},
     strength: { seconds: 92, quote: "Read the passage", feedback: "You anchored the point." },
     growth: { seconds: 4504, quote: "Moving on", feedback: "Name the connection." } }
 };
@@ -653,7 +654,7 @@ await page.route("**/api/sunday", async route => {
   if (token === "pending") await delayed;
   if (token === "recover" && ++recoveryHits === 1) return route.fulfill({status:503, json:{}});
   await route.fulfill({ json: { reports: token === "other" ? [] : [sundayFixture,
-    {...sundayFixture, video_id:"earlier_123", title:"Earlier", published_at:"2026-12-13T14:09:00Z"}] } });
+    {...sundayFixture, report:{...sundayFixture.report,evidence:undefined}, video_id:"earlier_123", title:"Earlier", published_at:"2026-12-13T14:09:00Z"}] } });
 });
 await page.evaluate(() => {
   const {state, ui, render} = window.__pf;
@@ -670,6 +671,11 @@ await coach.locator("summary").first().click({timeout:4000});
 check("Private feedback escapes titles and links to the matching sermon and recording",
   await coach.locator("img").count() === 0 && await coach.locator("[data-sermon-card]").count() === 1 &&
   await coach.locator("a").first().getAttribute("href") === "https://www.youtube.com/watch?v=v1dEo123456&t=92s");
+check("Caption evidence and context appear only for checked reports",
+  await coach.getByText("Listen in context", {exact:true}).count() === 1 &&
+  (await coach.locator("small").first().innerText()).includes("auto-captions") &&
+  await coach.locator("a").nth(2).getAttribute("href") === "https://www.youtube.com/watch?v=v1dEo123456&t=4550s" &&
+  (await coach.locator(".sunday-history small").textContent()).includes("Replay each moment"));
 for (const width of [320,390,1024]) {
   await page.setViewportSize({ width, height: 780 });
   check("Sunday coach fits at " + width, await coach.evaluate(el => el.scrollWidth <= el.clientWidth && el.getBoundingClientRect().right <= innerWidth));
