@@ -2683,21 +2683,28 @@ function sundayCard(row) {
     attr(matches[0].id) + '">Open sermon</button>' : "";
   if (row.status !== "ready" || !row.report) {
     const message = row.status === "processing" && Date.now() - Date.parse(row.retry_at) < 0
-      ? "Reviewing the recording…" : "Recording review unavailable. " +
+      ? "Reviewing the recording and captions…" : "We couldn’t verify this review. " +
         (row.attempts < 3 && Date.now() - Date.parse(row.published_at) < 6 * 86400000
-          ? "The next scheduled check can retry." : "Check the public video and coach settings.");
+          ? "The next scheduled check can retry." : "Check the public replay, English captions and coach settings.");
     return '<p><strong>' + heading + '</strong><br>' + message + '</p>';
   }
   const r = row.report;
+  const context = r.evidence?.version === 1 && r.evidence.context;
+  const source = context
+    ? "Replay links matched to YouTube " + (r.evidence.kind === "ASR" ? "auto-captions" : "captions") +
+      ". Listen in context and weigh the AI feedback."
+    : "AI feedback from YouTube. Replay each moment to check the wording and timing.";
   function moment(label, m) {
     const at = fmtClock(m.seconds);
     const href = "https://www.youtube.com/watch?v=" + encodeURIComponent(row.video_id) + "&amp;t=" + Number(m.seconds) + "s";
     return '<h3>' + label + '</h3><a target="_blank" rel="noopener noreferrer" href="' + href +
-      '">▶ ' + at + ' · “' + escapeHtml(m.quote) + '”</a><p>' + escapeHtml(m.feedback) + '</p>';
+      '">▶ ' + at + ' · “' + escapeHtml(m.quote) + '”</a>' +
+      (m.feedback ? '<p>' + escapeHtml(m.feedback) + '</p>' : '');
   }
   return '<details class="sunday-card" data-sunday-key="' + attr(row.video_id) + '"><summary>' + heading + '</summary>' +
-    '<small>AI feedback from YouTube. Replay each moment to check the wording and timing.</small>' +
+    '<small>' + source + '</small>' +
     moment("What worked", r.strength) + moment("Where to grow", r.growth) +
+    (context ? moment("Listen in context", context) : "") +
     '<div class="sunday-practice"><strong>Practice · ' + escapeHtml(r.skill) + '</strong><p>' +
     escapeHtml(r.exercise) + '</p><p>' + escapeHtml(r.question) + '</p></div>' + link + '</details>';
 }
