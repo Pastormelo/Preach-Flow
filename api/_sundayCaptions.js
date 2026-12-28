@@ -86,6 +86,28 @@ async function fetchTrack(env, videoId, deadline, diagnostic) {
   return { kind: track.snippet.trackKind === "asr" ? "ASR" : track.snippet.trackKind, cues: parseSrt(srt, duration) };
 }
 
+const NON_SPEECH = /(?:\[\s*(?:music|applause|laughter|cheering|singing|inaudible|silence|crosstalk|__)\s*\]|\(\s*(?:music|applause|laughter|cheering|singing|inaudible|silence)\s*\)|♪+)/gi;
+
+class VerificationFailure extends Error {
+  constructor(reason, detail = "") {
+    super(reason);
+    this.reason = reason;
+    this.detail = detail;
+    this.retryable = false;
+  }
+}
+
+function decodeEntities(raw) {
+  return raw
+    .replace(/<[^>]*>/g, "")
+    .replace(/&amp;/gi, "&")
+    .replace(/&#39;|&#x27;|&apos;/gi, "'")
+    .replace(/&quot;|&#34;/gi, '"')
+    .replace(/&nbsp;|&#160;/gi, " ")
+    .replace(/&gt;|&#62;/gi, ">")
+    .replace(/&lt;|&#60;/gi, "<");
+}
+
 function parseSrt(srt, duration) {
   const stamp = /^(\d{2}):([0-5]\d):([0-5]\d)[,.](\d{3})$/;
   const seconds = value => {
@@ -94,15 +116,16 @@ function parseSrt(srt, duration) {
     return Number(m[1]) * 3600 + Number(m[2]) * 60 + Number(m[3]) + Number(m[4]) / 1000;
   };
   const cues = [];
-  for (const block of srt.replace(/\r\n?/g, "\n").trim().split(/\n[ \t]*\n+/)) {
+  let speechCount = 0;
+  let pendingBreak = false;
+  for (const block of srt.replace(/^\uFEFF/, "").replace(/\r\n?/g, "\n").trim().split(/\n[ \t]*\n+/)) {
     const [index, line, ...body] = block.split("\n");
     if (!/^\d+$/.test(index.trim()) || !line) throw new CaptionFailure("cue_structure");
     const pair = line.trim().split(/\s+-->\s+/);
     if (pair.length !== 2) throw new CaptionFailure("timing");
     const [start, end] = pair.map(seconds);
-    const text = body.join(" ").replace(/<[^>]*>/g, "").replace(/&amp;/g, "&")
-      .replace(/&#39;|&apos;/g, "'").replace(/&quot;/g, '"').replace(/\s+/g, " ").trim();
-    if (!text) throw new CaptionFailure("empty_text");
+    const decoded = decodeEntities(body.join(" ")).replace(/\s+/g, " ").trim();
+    if (!decoded) throw new CaptionFailure("empty_text");
     if (start < (cues.at(-1)?.start ?? 0)) throw new CaptionFailure("out_of_order");
     // Rolling captions can overlap the cutoff. Bound both sides of the
     // replay tail by time, regardless of which cue is last in the file.
@@ -112,13 +135,50 @@ function parseSrt(srt, duration) {
     if (end - start > 30) throw new CaptionFailure("long_cue");
     if (end > duration + 1 && start < duration - REPLAY_TAIL_SECONDS)
       throw new CaptionFailure("time_range_early_start");
-    if (text.length > 800) throw new CaptionFailure("long_text");
-    cues.push({ start, end: Math.min(end, duration), text });
+    if (decoded.length > 800) throw new CaptionFailure("long_text");
+    const clampedEnd = Math.min(end, duration);
+    const hadNonSpeech = NON_SPEECH.test(decoded);
+    NON_SPEECH.lastIndex = 0;
+    const segments = decoded.split(/\s*>{2,}\s*/);
+    let addedSpeech = false;
+    for (let i = 0; i < segments.length; i++) {
+      if (i > 0) pendingBreak = true;
+      const cleaned = segments[i].replace(NON_SPEECH, " ").replace(/\s+/g, " ").trim();
+      if (!cleaned) continue;
+      const cue = pendingBreak
+        ? { start, end: clampedEnd, text: cleaned, speakerBreak: true }
+        : { start, end: clampedEnd, text: cleaned };
+      cues.push(cue);
+      speechCount++;
+      addedSpeech = true;
+      pendingBreak = false;
+    }
+    if (!addedSpeech) {
+      if (!hadNonSpeech) throw new CaptionFailure("empty_text");
+      cues.push({ start, end: clampedEnd, text: "", nonSpeech: true });
+    }
   }
   // Don't accept an isolated excerpt as if we had checked the whole message.
-  if (cues.length < 3 || cues[0].start > 180 || duration - cues.at(-1).end > 180 ||
+  if (speechCount < 3 || cues.length < 3 || cues[0].start > 180 || duration - cues.at(-1).end > 180 ||
       cues.some((c, i) => i && c.start - cues[i-1].end > 180)) throw new CaptionFailure("coverage");
   return cues;
+}
+
+function formatTimestamp(sec) {
+  const total = Math.max(0, Math.floor(sec));
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  const s = String(total % 60).padStart(2, "0");
+  return h ? h + ":" + String(m).padStart(2, "0") + ":" + s : m + ":" + s;
+}
+
+function formatCaptionTrack(track) {
+  const lines = [];
+  track.cues.forEach((c, i) => {
+    if (c.nonSpeech || !c.text) return;
+    lines.push("[" + i + "|" + formatTimestamp(c.start) + "] " + c.text);
+  });
+  return lines;
 }
 
 function words(text) {
@@ -126,43 +186,102 @@ function words(text) {
     m => ({ key: m[0].toLowerCase().replaceAll("’", "'"), from: m.index, to: m.index + m[0].length }));
 }
 
-// Never use a model timestamp to break a tie. Match contiguous words, even across cue boundaries.
+// Never use a model timestamp to break a tie. Match contiguous words, even across cue boundaries,
+// while never bridging across speaker-change markers.
 function verifyMoments(track, draft, verdict) {
-  if (!["supported", "revised"].includes(verdict?.decision)) throw Error("Review withheld");
-  const tokens = track.cues.flatMap(c => words(c.text).map(w => ({ ...w, c })));
-  function locate(quote, original) {
-    if (typeof quote !== "string" || quote.length > 264) throw Error("Missing excerpt");
+  if (!verdict || typeof verdict !== "object" || Array.isArray(verdict)) {
+    throw new VerificationFailure("invalid_structure");
+  }
+  if (verdict.decision === "withhold") throw new VerificationFailure("model_withheld");
+  if (!["supported", "revised"].includes(verdict.decision)) {
+    throw new VerificationFailure("invalid_decision");
+  }
+  let turn = 0;
+  let idx = 0;
+  const tokens = [];
+  track.cues.forEach((c, cueIndex) => {
+    if (c.speakerBreak) turn++;
+    if (c.nonSpeech || !c.text) return;
+    for (const w of words(c.text)) {
+      tokens.push({ ...w, c, cueIndex, turn, idx: idx++ });
+    }
+  });
+  function locate(slot, quote, original) {
+    if (typeof quote !== "string" || !quote.trim()) {
+      throw new VerificationFailure("missing_quote", "slot=" + slot);
+    }
+    if (quote.length > 264) {
+      throw new VerificationFailure("quote_too_long", "slot=" + slot + " len=" + quote.length);
+    }
     const keys = words(quote).map(w => w.key);
-    if (keys.length < 8 || keys.length > 20 || new Set(keys).size < 4) throw Error("Weak excerpt");
+    const unique = new Set(keys).size;
+    if (keys.length < 8 || keys.length > 20 || unique < 4) {
+      throw new VerificationFailure("word_count", "slot=" + slot + " words=" + keys.length + " unique=" + unique);
+    }
     const matches = (list, i) => keys.every((key, j) => list[i+j]?.key === key);
     if (original) {
       const source = words(original);
-      if (!source.some((_, i) => matches(source, i))) throw Error("Changed evidence");
+      if (!source.some((_, i) => matches(source, i))) {
+        throw new VerificationFailure("draft_mismatch", "slot=" + slot + " quote_words=" + keys.length + " draft_words=" + source.length);
+      }
     }
+    let rawHits = 0;
     const hits = [];
-    tokens.forEach((_, i) => {
-      if (!matches(tokens, i)) return;
+    for (let i = 0; i <= tokens.length - keys.length; i++) {
+      if (!matches(tokens, i)) continue;
+      rawHits++;
       const span = tokens.slice(i, i + keys.length);
       if (span.at(-1).c.end - span[0].c.start > 45 ||
-          span.some((w, j) => j && w.c.start - span[j-1].c.end > 4)) return;
+          span.some((w, j) => j && (w.turn !== span[j-1].turn || w.c.start - span[j-1].c.end > 4))) continue;
       hits.push(span);
-    });
-    if (hits.length !== 1) throw Error("Missing or ambiguous excerpt");
+    }
+    if (!hits.length) {
+      throw new VerificationFailure(
+        rawHits ? "caption_span_rejected" : "caption_not_found",
+        "slot=" + slot + " raw_hits=" + rawHits
+      );
+    }
+    if (hits.length > 1) {
+      throw new VerificationFailure("caption_ambiguous", "slot=" + slot + " hits=" + hits.length);
+    }
     const span = hits[0], first = span[0], last = span.at(-1);
     const cues = [...new Set(span.map(w => w.c))];
     const exact = cues.map(c => c.text.slice(c === first.c ? first.from : 0,
       c === last.c ? last.to : undefined)).join(" ");
-    if (exact.length > 264) throw Error("Oversize excerpt");
-    return { seconds: Math.floor(first.c.start), end: last.c.end, quote: exact };
+    if (exact.length > 264) {
+      throw new VerificationFailure("exact_too_long", "slot=" + slot + " len=" + exact.length);
+    }
+    return {
+      slot,
+      seconds: Math.floor(first.c.start),
+      startTime: first.c.start,
+      endTime: last.c.end,
+      startIdx: first.idx,
+      endIdx: last.idx,
+      firstCue: first.cueIndex,
+      lastCue: last.cueIndex,
+      quote: exact
+    };
   }
-  const strength = locate(verdict.strength?.quote, draft.strength.quote);
-  const growth = locate(verdict.growth?.quote, draft.growth.quote);
-  const context = locate(verdict.contextQuote);
-  const all = [strength, growth, context].sort((a,b) => a.seconds - b.seconds);
-  if (all.some((x,i) => i && x.seconds < all[i-1].end) ||
-      Math.abs(context.seconds - growth.seconds) > 180) throw Error("Insufficient context");
+  const strength = locate("strength", verdict.strength?.quote, draft.strength.quote);
+  const growth = locate("growth", verdict.growth?.quote, draft.growth.quote);
+  const context = locate("context", verdict.contextQuote);
+  const all = [strength, growth, context].sort((a, b) => a.startIdx - b.startIdx);
+  for (let i = 1; i < all.length; i++) {
+    const prev = all[i - 1], curr = all[i];
+    const disjointTokens = curr.startIdx > prev.endIdx;
+    const separatedInTime = curr.startTime >= prev.endTime;
+    const distinctOverlappingCues = curr.firstCue > prev.lastCue && curr.startTime > prev.startTime;
+    if (!disjointTokens || (!separatedInTime && !distinctOverlappingCues)) {
+      throw new VerificationFailure("overlap", "pair=" + prev.slot[0] + "_" + curr.slot[0]);
+    }
+  }
+  const deltaSec = Math.abs(context.startTime - growth.startTime);
+  if (deltaSec > 180) {
+    throw new VerificationFailure("context_distance", "delta_sec=" + Math.round(deltaSec));
+  }
   const publicMoment = ({ seconds, quote }) => ({ seconds, quote });
   return { strength: publicMoment(strength), growth: publicMoment(growth), context: publicMoment(context) };
 }
 
-module.exports = { captionsConfigured, loadCaptions, parseSrt, verifyMoments };
+module.exports = { captionsConfigured, loadCaptions, parseSrt, formatCaptionTrack, verifyMoments, VerificationFailure };

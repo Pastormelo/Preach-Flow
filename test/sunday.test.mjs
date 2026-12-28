@@ -558,3 +558,340 @@ test("the retry policy never retries Planning Center", async t => {
   assert.equal((await call(cron,single)).code,503);
   assert.equal(fetch.mock.callCount(),1);
 });
+
+// ---- Regression tests: Sunday Coach verification pipeline improvements ----
+
+function buildTimedSrt(entries) {
+  const fmt = sec => {
+    const h = Math.floor(sec / 3600);
+    const m = Math.floor((sec % 3600) / 60);
+    const s = Math.floor(sec % 60);
+    const ms = Math.round((sec - Math.floor(sec)) * 1000);
+    return `${String(h).padStart(2, "0")}:${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")},${String(ms).padStart(3, "0")}`;
+  };
+  return entries.map(([a, b, text], i) => `${i + 1}\n${fmt(a)} --> ${fmt(b)}\n${text}`).join("\r\n\r\n");
+}
+
+test("both initial video assessment and independent context review receive indexed timestamped captions while preserving video analysis", async t => {
+  const bodies = { video: null, context: null };
+  const logs = [];
+  for (const key of ["info", "error"]) t.mock.method(console, key, (...args) => logs.push(args.join(" ")));
+  const s = fixture(t, { user: env.PREACHFLOW_COACH_USER_ID });
+  const baseFetch = globalThis.fetch;
+  t.mock.method(globalThis, "fetch", async (url, options) => {
+    if (new URL(url).hostname === "generativelanguage.googleapis.com") {
+      const parsed = JSON.parse(options.body);
+      if (parsed.contents[0].parts[0].fileData) bodies.video = parsed;
+      else bodies.context = parsed;
+    }
+    return baseFetch(url, options);
+  });
+
+  assert.equal(await run(env, now), "ready");
+  assert.ok(bodies.video && bodies.context);
+
+  // Stage 1 preserves video fileData + MEDIA_RESOLUTION_LOW AND includes indexed timestamped captions.
+  assert.equal(bodies.video.contents[0].parts[0].fileData.fileUri, "https://www.youtube.com/watch?v=ABCDE_12345");
+  assert.equal(bodies.video.generationConfig.mediaResolution, "MEDIA_RESOLUTION_LOW");
+  assert.match(bodies.video.contents[0].parts[1].text, /spoken delivery/i);
+  assert.match(bodies.video.contents[0].parts[1].text, /directly from the supplied caption track/i);
+  const videoCaptions = JSON.parse(bodies.video.contents[0].parts[2].text).captions;
+  assert.equal(videoCaptions[0], "[0|0:00] Before we start, here is the reading.");
+  assert.equal(videoCaptions[1], "[1|0:20] When the sun sets tonight");
+  assert.equal(videoCaptions[3], "[3|1:10] " + report.growth.quote);
+
+  // Stage 2 receives the same indexed timestamped captions and zero model-generated timing hints.
+  const ctxEvidence = JSON.parse(bodies.context.contents[0].parts[1].text);
+  assert.deepEqual(ctxEvidence.captions, videoCaptions);
+  assert.equal(ctxEvidence.draft.strength.seconds, undefined);
+  assert.equal(ctxEvidence.draft.growth.seconds, undefined);
+
+  // Stage timing diagnostics are emitted and strictly privacy-safe.
+  const joined = logs.join("\n");
+  assert.match(joined, /\[sunday\] stage_ok captions ms=\d+ cues=6 kind=ASR/);
+  assert.match(joined, /\[sunday\] stage_ok video ms=\d+ strength_words=11 growth_words=9/);
+  assert.match(joined, /\[sunday\] stage_ok context ms=\d+ decision=revised/);
+  assert.doesNotMatch(joined, /ABCDE_12345|When the sun sets|Monday morning|Take a meal|This last phrase|yt-refresh|server-only/);
+
+  // Transcript never persisted in storage.
+  assert.ok(!JSON.stringify(s.rows).includes("This last phrase"));
+  assert.ok(!JSON.stringify(s.rows).includes("[0|0:00]"));
+});
+
+test("sub-second adjacent cues and overlapping ASR cues verify cleanly using disjoint token spans and precise timestamps", () => {
+  const { parseSrt, verifyMoments } = captions;
+  const strengthQ = "Love came down into our darkness when we could not climb up";
+  const growthQ = "So let us move quickly now into the second point today";
+  const contextQ = "Think about your coworker carrying grief through this winter season";
+  const baseDraft = {
+    skill: "Transitions",
+    strength: { seconds: 900, quote: strengthQ, feedback: "Anchored in the text." },
+    growth: { seconds: 1500, quote: growthQ, feedback: "Tighten the transition." },
+  };
+  const baseVerdict = {
+    decision: "revised",
+    strength: { quote: strengthQ, feedback: "Anchored in the text." },
+    growth: { quote: growthQ, feedback: "You added an example right after; bridge into it cleanly." },
+    contextQuote: contextQ,
+  };
+
+  // 1. Sub-second non-overlapping adjacent cues within the same integer second (105.400 -> 105.600)
+  const subSecondTrack = {
+    cues: parseSrt(buildTimedSrt([
+      [5, 9, "Opening prayer before reading the passage together."],
+      [40.2, 44.5, strengthQ],
+      [100.0, 105.4, growthQ],
+      [105.6, 110.2, contextQ],
+      [120.0, 124.0, "Closing benediction for the church."],
+    ]), 130),
+  };
+  const m1 = verifyMoments(subSecondTrack, baseDraft, baseVerdict);
+  // Incorrect Stage 1 timestamps (900, 1500) are replaced by exact caption timestamps (40, 100, 105).
+  assert.deepEqual([m1.strength.seconds, m1.growth.seconds, m1.context.seconds], [40, 100, 105]);
+
+  // 2. Overlapping rolling YouTube ASR cues with distinct text (100.0..105.8 and 104.6..110.2)
+  const overlappingTrack = {
+    cues: parseSrt(buildTimedSrt([
+      [5, 9, "Opening prayer before reading the passage together."],
+      [40.2, 44.5, strengthQ],
+      [100.0, 105.8, growthQ],
+      [104.6, 110.2, contextQ],
+      [120.0, 124.0, "Closing benediction for the church."],
+    ]), 130),
+  };
+  const m2 = verifyMoments(overlappingTrack, baseDraft, baseVerdict);
+  assert.deepEqual([m2.strength.seconds, m2.growth.seconds, m2.context.seconds], [40, 100, 104]);
+
+  // 3. Precise float timestamp boundary at exactly 180s (not widened!)
+  const inside180 = {
+    cues: parseSrt(buildTimedSrt([
+      [5, 9, "Opening reading."],
+      [40.2, 44.5, strengthQ],
+      [100.5, 105.0, growthQ],
+      [200.0, 204.0, "Middle explanation of the chapter."],
+      [280.3, 285.0, contextQ], // 179.8s delta -> valid
+      [300.0, 304.0, "Closing benediction."],
+    ]), 310),
+  };
+  assert.equal(verifyMoments(inside180, baseDraft, baseVerdict).context.seconds, 280);
+
+  const outside180 = {
+    cues: parseSrt(buildTimedSrt([
+      [5, 9, "Opening reading."],
+      [40.2, 44.5, strengthQ],
+      [100.5, 105.0, growthQ],
+      [200.0, 204.0, "Middle explanation of the chapter."],
+      [280.9, 285.0, contextQ], // 180.4s delta -> rejected (strict 180s preserved)
+      [300.0, 304.0, "Closing benediction."],
+    ]), 310),
+  };
+  assert.throws(() => verifyMoments(outside180, baseDraft, baseVerdict), err => err.reason === "context_distance");
+
+  // 4. Duplicated rolling captions repeating a phrase across adjacent cues remain strictly rejected.
+  const duplicatedRolling = {
+    cues: parseSrt(buildTimedSrt([
+      [5, 9, "Opening reading."],
+      [40.2, 44.5, strengthQ],
+      [100.0, 104.5, growthQ],
+      [103.5, 108.0, growthQ + " " + contextQ],
+      [120.0, 124.0, "Closing benediction."],
+    ]), 130),
+  };
+  assert.throws(() => verifyMoments(duplicatedRolling, baseDraft, baseVerdict), err => err.reason === "caption_ambiguous");
+
+  // 5. Same-cue collision or overlapping token spans remain strictly rejected.
+  const sameCue = {
+    cues: parseSrt(buildTimedSrt([
+      [5, 9, "Opening reading."],
+      [40.2, 44.5, strengthQ],
+      [100.0, 112.0, growthQ + " " + contextQ],
+      [120.0, 124.0, "Closing benediction."],
+    ]), 130),
+  };
+  assert.throws(() => verifyMoments(sameCue, baseDraft, baseVerdict), err => err.reason === "overlap");
+});
+
+test("normalize SRT entities and non-speech markers without combining statements from different speakers", () => {
+  const { parseSrt, formatCaptionTrack, verifyMoments } = captions;
+  const sQuote = "Love came down into our darkness when we couldn't climb up";
+  const gQuote = "Where will this promise take you on Monday morning";
+  const cQuote = "Take a meal to the neighbor across the street";
+  const raw = "\uFEFF" + buildTimedSrt([
+    [2, 6, "[Music]"],
+    [8, 12, "Worship leader: Thank you for singing &amp; praying together. &gt;&gt; Love came down into our darkness"],
+    [12.2, 13.0, "[Applause]"],
+    [13.1, 17.5, "when we couldn&#x27;t&nbsp;climb up ♪"],
+    [50, 54, "&gt;&gt; " + gQuote + " &lt;pause&gt;"],
+    [80, 84, "(Laughter) " + cQuote],
+    [100, 104, "Closing prayer for the congregation. &gt;&gt; [Applause]"],
+    [104.5, 108, "Second speaker greeting everyone after the service."],
+  ]);
+  const track = { kind: "ASR", cues: parseSrt(raw, 115) };
+  const formatted = formatCaptionTrack(track);
+  assert.ok(!formatted.some(line => /\[Music\]|\[Applause\]|\(Laughter\)|♪|&gt;|&lt;|&#x27;|&nbsp;/.test(line)));
+
+  // Single speaker across brief [Applause] verifies cleanly and displays clean caption text.
+  const matched = verifyMoments(track,
+    { strength: { quote: sQuote }, growth: { quote: gQuote } },
+    { decision: "supported", strength: { quote: sQuote, feedback: "Good." }, growth: { quote: gQuote, feedback: "Good." }, contextQuote: cQuote }
+  );
+  assert.equal(matched.strength.seconds, 8);
+  assert.equal(matched.strength.quote, sQuote);
+  assert.ok(!matched.strength.quote.includes("Applause"));
+
+  // Combining words from two different speakers across mid-cue ">>" MUST be rejected.
+  const crossSpeakerMidCue = "Thank you for singing & praying together Love came down into";
+  assert.throws(() => verifyMoments(track,
+    { strength: { quote: crossSpeakerMidCue }, growth: { quote: gQuote } },
+    { decision: "supported", strength: { quote: crossSpeakerMidCue, feedback: "Bad." }, growth: { quote: gQuote, feedback: "Good." }, contextQuote: cQuote }
+  ), err => err.reason === "caption_span_rejected");
+
+  // Combining words across trailing ">> [Applause]" into the next cue MUST also be rejected.
+  const crossSpeakerTrailing = "Closing prayer for the congregation Second speaker greeting everyone";
+  assert.throws(() => verifyMoments(track,
+    { strength: { quote: crossSpeakerTrailing }, growth: { quote: gQuote } },
+    { decision: "supported", strength: { quote: crossSpeakerTrailing, feedback: "Bad." }, growth: { quote: gQuote, feedback: "Good." }, contextQuote: cQuote }
+  ), err => err.reason === "caption_span_rejected");
+
+  // Pure music tracks with fewer than 3 speech cues still fail coverage.
+  const musicOnly = buildTimedSrt([[2, 6, "[Music]"], [40, 44, "[Music]"], [80, 84, "[Applause]"]]);
+  assert.throws(() => parseSrt(musicOnly, 100), /coverage/);
+});
+
+test("strict anti-fabrication rules preserve negations, Scripture references, repeated phrases and reject fabricated quotes", () => {
+  const { parseSrt, verifyMoments } = captions;
+  const scriptRef = "In First John 4:9 God did not wait for us to climb up";
+  const refrain = "Love came down into our broken world to rescue sinners";
+  const growthQ = "Where will this promise take you on Monday morning";
+  const contextQ = "Take a meal to the neighbor across the street";
+  const track = {
+    cues: parseSrt(buildTimedSrt([
+      [5, 9, "Opening reading."],
+      [20, 25, scriptRef],
+      [45, 50, refrain],
+      [70, 74, growthQ],
+      [110, 114, contextQ],
+      [150, 155, refrain], // repeated refrain!
+      [170, 174, "Closing benediction."],
+    ]), 180),
+  };
+
+  // 1. Exact Scripture reference + negation preserved passes.
+  const ok = verifyMoments(track,
+    { strength: { quote: scriptRef }, growth: { quote: growthQ } },
+    { decision: "revised", strength: { quote: scriptRef, feedback: "Clear." }, growth: { quote: growthQ, feedback: "Clarify." }, contextQuote: contextQ }
+  );
+  assert.equal(ok.strength.seconds, 20);
+
+  // 2. Dropped negation ("did not wait" -> "did wait") is strictly rejected (no fuzzy matching).
+  const droppedNegation = "In First John 4:9 God did wait for us to climb up";
+  assert.throws(() => verifyMoments(track,
+    { strength: { quote: droppedNegation }, growth: { quote: growthQ } },
+    { decision: "supported", strength: { quote: droppedNegation, feedback: "Clear." }, growth: { quote: growthQ, feedback: "Clarify." }, contextQuote: contextQ }
+  ), err => err.reason === "caption_not_found");
+
+  // 3. Scripture reference formatting mismatch ("1st John 4 9" vs "First John 4:9") is strictly rejected (no fuzzy matching).
+  const altRef = "In 1st John 4 9 God did not wait for us to climb up";
+  assert.throws(() => verifyMoments(track,
+    { strength: { quote: altRef }, growth: { quote: growthQ } },
+    { decision: "supported", strength: { quote: scriptRef, feedback: "Clear." }, growth: { quote: growthQ, feedback: "Clarify." }, contextQuote: contextQ }
+  ), err => err.reason === "draft_mismatch");
+
+  // 4. Repeated sermon refrain is strictly rejected (never auto-selected).
+  assert.throws(() => verifyMoments(track,
+    { strength: { quote: refrain }, growth: { quote: growthQ } },
+    { decision: "supported", strength: { quote: refrain, feedback: "Clear." }, growth: { quote: growthQ, feedback: "Clarify." }, contextQuote: contextQ }
+  ), err => err.reason === "caption_ambiguous");
+
+  // 5. Fabricated quotation never in captions is strictly rejected.
+  const fabricated = "This completely invented sermon sentence was never spoken on Sunday";
+  assert.throws(() => verifyMoments(track,
+    { strength: { quote: fabricated }, growth: { quote: growthQ } },
+    { decision: "supported", strength: { quote: fabricated, feedback: "Clear." }, growth: { quote: growthQ, feedback: "Clarify." }, contextQuote: contextQ }
+  ), err => err.reason === "caption_not_found");
+});
+
+test("deterministic verification failures stop paid video reprocessing while transient provider failures remain retryable", async t => {
+  // 1. Deterministic failure (out-of-context criticism -> model_withheld): marks attempts=3 so next day skips without re-billing video.
+  {
+    const logs = [];
+    for (const key of ["info", "error"]) t.mock.method(console, key, (...args) => logs.push(args.join(" ")));
+    const s = fixture(t, { checked: { decision: "withhold" } });
+    assert.equal(await run(env, now), "waiting");
+    assert.equal(s.rows[0].attempts, 3);
+    assert.equal(await run(env, now + 86400000), "skipped");
+    assert.equal(s.analyses, 1);
+    assert.equal(s.checks, 1);
+    const joined = logs.join("\n");
+    assert.match(joined, /\[sunday\] review_failure context model_withheld ms=\d+/);
+    assert.match(joined, /\[sunday\] run_waiting context model_withheld terminal/);
+  }
+
+  // 2. Deterministic incomplete structured response (missing exercise field when supported): stops retries + logs exact field code.
+  {
+    const logs = [];
+    for (const key of ["info", "error"]) t.mock.method(console, key, (...args) => logs.push(args.join(" ")));
+    const s = fixture(t, { checked: { ...verdict, exercise: undefined } });
+    assert.equal(await run(env, now), "waiting");
+    assert.equal(s.rows[0].attempts, 3);
+    assert.equal(await run(env, now + 86400000), "skipped");
+    assert.equal(s.analyses, 1);
+    const joined = logs.join("\n");
+    assert.match(joined, /\[sunday\] review_failure context invalid_field field=exercise missing=1 ms=\d+/);
+    assert.match(joined, /\[sunday\] run_waiting context invalid_field terminal/);
+  }
+
+  // 3. Transient provider failure (daily quota 429 on context): leaves attempts=1 so next day retries and succeeds.
+  {
+    const logs = [];
+    for (const key of ["info", "error"]) t.mock.method(console, key, (...args) => logs.push(args.join(" ")));
+    const quota = unavailable(429, null, [{
+      "@type": "type.googleapis.com/google.rpc.QuotaFailure",
+      violations: [{ quotaId: "GenerateRequestsPerDayPerProjectPerModel" }]
+    }]);
+    const s = fixture(t, { contextErrors: [quota] });
+    assert.equal(await run(env, now), "waiting");
+    assert.equal(s.rows[0].attempts, 1);
+    assert.match(logs.join("\n"), /\[sunday\] run_waiting context quota_exhausted retryable/);
+    assert.equal(await run(env, now + 86400000), "ready");
+    assert.equal(s.analyses, 2);
+    assert.equal(s.checks, 2);
+  }
+});
+
+for (const [label, body, expectedLog] of [
+  ["finishReason RECITATION", { candidates: [{ finishReason: "RECITATION" }] }, /review_failure context finish_reason finish=RECITATION/],
+  ["finishReason MAX_TOKENS", { candidates: [{ finishReason: "MAX_TOKENS", content: { parts: [{ text: '{"decision":"revised"' }] } }] }, /review_failure context finish_reason finish=MAX_TOKENS/],
+  ["thoughts-only empty output", { candidates: [{ finishReason: "STOP", content: { parts: [{ thought: true, text: "internal reasoning" }] } }] }, /review_failure context empty_output parts=1 text_parts=0/],
+  ["array JSON root", { candidates: [{ finishReason: "STOP", content: { parts: [{ text: "[]" }] } }] }, /review_failure context invalid_structure/],
+  ["invalid decision value", { candidates: [{ finishReason: "STOP", content: { parts: [{ text: JSON.stringify({ decision: "maybe" }) }] } }] }, /review_failure context invalid_decision/],
+  ["malformed JSON text", { candidates: [{ finishReason: "STOP", content: { parts: [{ text: "{not json" }] } }] }, /review_failure context invalid_json/],
+]) {
+  test("structured response diagnostics identify incomplete context output without leaking text: " + label, async t => {
+    const logs = [];
+    for (const key of ["info", "error"]) t.mock.method(console, key, (...args) => logs.push(args.join(" ")));
+    const s = fixture(t, { contextErrors: [json(body)] });
+    assert.equal(await run(env, now), "waiting");
+    assert.equal(s.rows[0].attempts, 3);
+    assert.equal(s.rows[0].report, undefined);
+    const joined = logs.join("\n");
+    assert.match(joined, expectedLog);
+    assert.match(joined, /\[sunday\] context review_unavailable/);
+    assert.doesNotMatch(joined, /internal reasoning|When the sun sets|ABCDE_12345|yt-refresh/);
+  });
+}
+
+test("transient context timeout logs timeout diagnostic and stays retryable for the next run", async t => {
+  const logs = [];
+  for (const key of ["info", "error"]) t.mock.method(console, key, (...args) => logs.push(args.join(" ")));
+  const s = fixture(t, { contextErrors: [Promise.reject(new DOMException("aborted", "TimeoutError"))] });
+  assert.equal(await run(env, now), "waiting");
+  assert.equal(s.rows[0].attempts, 1);
+  const joined = logs.join("\n");
+  assert.match(joined, /\[sunday\] context timeout/);
+  assert.match(joined, /\[sunday\] review_failure context timeout ms=\d+/);
+  assert.match(joined, /\[sunday\] run_waiting context timeout retryable/);
+  assert.equal(await run(env, now + 86400000), "ready");
+  assert.equal(s.analyses, 2);
+  assert.equal(s.checks, 2);
+});
