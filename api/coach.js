@@ -32,10 +32,12 @@ module.exports = async function handler(req, res) {
         ...(context ? [{role:"user",content:body.coachingTask === true ? context : JSON.stringify({referenceMaterial:context})}] : []),
         ...messages,
       ],
+      json: body.coachingTask === true,
       maxTokens: 1000,
     });
 
-    res.status(200).json(result);
+    const failed = body.coachingTask === true && (result.error || result.configured === false);
+    res.status(failed ? (result.status || 503) : 200).json(result);
   } catch (error) {
     res.status(500).json({ text: "Coach request failed." });
   }

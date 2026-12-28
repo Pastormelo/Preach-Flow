@@ -2519,7 +2519,7 @@ function mentorRow(line = "") {
   const [name,...skill] = line.split("|");
   return `<div class="mentor-row">
     <label>Preacher<input class="pf-input" data-action="mentor-name" value="${attr(name.trim())}"></label>
-    <label>Technique to practice<input class="pf-input" data-action="mentor-skill" value="${attr(skill.join("|").trim())}"></label>
+    <label>Technique to practice<textarea class="pf-ws-input" rows="2" data-action="mentor-skill">${escapeHtml(skill.join("|").trim())}</textarea></label>
     <button type="button" class="pf-btn pf-btn-ghost" data-action="mentor-remove">Remove</button>
   </div>`;
 }
@@ -2527,7 +2527,7 @@ function mentorRow(line = "") {
 function saveMentors(list) {
   state.preachingProfile.influences = [...list.querySelectorAll(".mentor-row")].map(row=>{
     const name = row.querySelector('[data-action="mentor-name"]').value.trim().replaceAll("|", " ");
-    const skill = row.querySelector('[data-action="mentor-skill"]').value.trim();
+    const skill = row.querySelector('[data-action="mentor-skill"]').value.replace(/[\r\n]+/g, " ").trim();
     return skill ? `${name} | ${skill}` : name;
   }).filter(Boolean).join("\n");
   saveState();
@@ -3864,6 +3864,7 @@ function reportGroups(a,score,priority,levels) {
       ${r.self?`<p>Your rating · ${r.self}/4</p>`:""}
       <p>${escapeHtml(r.reason)}</p>
       ${r.level?`<p><b>Exercise</b> · ${escapeHtml(r.drill)}</p>
+        ${r.test ? `<p><b>On a fresh passage</b> · ${escapeHtml(r.test)}</p>` : ""}
         <label>My correction or reflection<textarea class="pf-ws-input" rows="2" data-row="${attr(r.id)}" data-action="report-reflection">${escapeHtml(r.reflection||"")}</textarea></label>
         <button class="pf-btn" data-action="report-dispute">${r.disputed?"Restore rating":"Dispute rating"}</button>
         ${r!==priority && (r.outcome||r.listener)?`<p>Your result · ${escapeHtml(r.outcome||"")}</p><p>Listener · ${escapeHtml(r.listener||"")}</p>`:""}
@@ -3907,6 +3908,7 @@ function reportResult(s,a,revision) {
         <p><b>Five-minute rehearsal</b> · Take a minute to locate the passage. ${escapeHtml(priority.drill)} Try it twice in 90 seconds each. Spend the final minute naming what changed.</p>
         <details><summary>Check the evidence and rating</summary>`:""}
       <blockquote>${escapeHtml(priority.quote)}</blockquote>
+      ${priority.second ? `<blockquote>${escapeHtml(priority.second)}</blockquote>` : ""}
       ${score && priority.verse?`<blockquote>${escapeHtml(priority.verse)}</blockquote>`:""}
       <p><strong>Guide ${priority.level}/4 · ${levels[priority.level-1]}</strong>${priority.self?" · You "+priority.self+"/4":""}</p>
       ${score?"</details>":`<p>${escapeHtml(priority.reason)}</p>
@@ -4166,6 +4168,7 @@ async function reviewCraft(panel) {
       body:JSON.stringify({coachingTask:true,context:prompt, messages:[{role:"user",content:JSON.stringify({passage,manuscript:source})}] }) });
     if (!response.ok) throw Error("Request failed");
     const data = await response.json();
+    if (data.error || data.configured === false) throw Error("Request failed");
     const review = {...parseCraftReview(data.text,source),id,skill,self,attempt,passage,version:REVIEW_VERSION,revision:revisionOf(source),when:Date.now()};
     const current = state.sermons.find(x => x.id === s.id);
     if (account !== ui.auth.user?.id || !current || current.passage !== passage ||
@@ -5444,6 +5447,7 @@ async function askStageGuide(panel) {
     if (!response.ok) throw Error("Connection");
     const data = await response.json();
     if (!panel.isConnected || ui.auth.user?.id !== account) return;
+    if (data.error || data.configured === false) throw Error("Connection");
     if (JSON.stringify(stageInput(panel)) !== JSON.stringify(request)) {
       status.textContent = "Your work or focus changed. Request fresh feedback.";
       return;
@@ -12299,6 +12303,11 @@ async function initSupabase(config) {
     const next = session?.user?.id || null;
     const previous = deviceOwner;
     const changed = next !== previous;
+    // Online startup can have a cached owner even when both session IDs are null.
+    if (event === "RESTORED" && !next) {
+      const cachedOwner = localStorage.getItem(LAST_OWNER);
+      if (cachedOwner) localStorage.removeItem(accountKey(cachedOwner));
+    }
     if (changed || event === "SIGNED_OUT") {
       ++sessionEpoch;
       ++loadSequence;
@@ -12323,7 +12332,8 @@ async function initSupabase(config) {
         localStorage.getItem(STORE_KEY) && hasCloudContent(stateSnapshot()) ? stateSnapshot() : null;
       deviceOwner = next;
       applyStateSnapshot(next ? loadState() : {});
-      state.view = next ? "home" : "signin";
+      if (!next) state.view = "signin";
+      else if (event !== "RESTORED" || state.view === "signin") state.view = "home";
       if (guest) ui.pendingGuest = guest;
     }
     if (next) localStorage.setItem(LAST_OWNER,next);

@@ -85,3 +85,13 @@ test("Coach and resource drafting isolate imported preferences from system instr
     assert.equal(JSON.parse(request.input[0].content).referenceMaterial,"PROFILE_FIXTURE");
   }
 });
+
+test("Structured coaching requests JSON and propagates engine failures without changing chat",async t=>{
+  const input={messages:[{role:"user",content:"Return JSON"}]};
+  for (const coachingTask of [true,false]) {
+    const r=await simulate(t,coach,{...input,coachingTask},"openai",429,{error:{code:"insufficient_quota"}});
+    assert.equal(r.request.text?.format?.type,coachingTask?"json_object":undefined);
+    assert.equal(r.status,coachingTask?429:200);
+    assert.equal(r.data.error,true);
+  }
+});

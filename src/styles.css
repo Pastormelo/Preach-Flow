@@ -8343,7 +8343,7 @@ body {
   align-items: end; gap: 12px; padding-block: 14px; border-bottom: 1px solid var(--pf-line);
 }
 .mentor-row label { min-width: 0; font-size: 14px; font-weight: 600; }
-.mentor-row input { width: 100%; min-height: 44px; margin-top: 6px; font-size: 16px; font-weight: 400; }
+.mentor-row input, .mentor-row textarea { width: 100%; min-height: 44px; margin-top: 6px; font-size: 16px; font-weight: 400; }
 [data-mentors] button, .manuscript-report [data-action="configure-dna"] { min-height: 44px; white-space: normal; }
 @media (max-width: 700px) {
   .mentor-row { grid-template-columns: minmax(0, 1fr); gap: 6px; }
