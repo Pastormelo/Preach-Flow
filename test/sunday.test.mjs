@@ -35,6 +35,7 @@ const channel = {channelId:env.YOUTUBE_CHANNEL_ID, liveBroadcastContent:"none"};
 const track = { videoId:"ABCDE_12345", isDraft:false, status:"serving", language:"en-US", trackKind:"ASR" };
 const json = o => new Response(JSON.stringify(o));
 function fixture(t, { episodes = [ep], type = "Person", speakers = 1, result = report, user = "other", checked = verdict, captions = srt,
+  contextErrors = [], videoErrors = [],
   video = channel, privacy = "public", tracks = [{id:"auto",snippet:track}] } = {}) {
   const state = { rows: [], analyses: 0, checks: 0, calls: [] };
   t.mock.method(globalThis, "fetch", async (url, options) => {
@@ -75,12 +76,14 @@ function fixture(t, { episodes = [ep], type = "Person", speakers = 1, result = r
       const payload = JSON.parse(options.body);
       if (!payload.contents[0].parts[0].fileData) {
         state.checks++;
+        if (contextErrors.length) return contextErrors.shift();
         assert.ok(options.body.includes("This last phrase"));
         assert.ok(!options.body.includes('"seconds"'));
         assert.deepEqual(payload.generationConfig.responseJsonSchema.required, ["decision"]);
         return json({candidates:[{finishReason:"STOP",content:{parts:[{text:JSON.stringify(checked)}]}}]});
       }
       state.analyses++;
+      if (videoErrors.length) return videoErrors.shift();
       assert.ok(!/do not transmit|server-only|Sunday \| Speaker/.test(options.body));
       const {contents, generationConfig} = JSON.parse(options.body);
       const [video] = contents[0].parts;
@@ -474,4 +477,84 @@ test("clip overlapping rolling captions in the last ten seconds, preserving ever
   assert.throws(() => captions.parseSrt(replay.replace("00:02:16,500", "00:02:24,001"), 134), /time_range/);
   assert.throws(() => captions.parseSrt(replay.replace("00:02:09,000", "00:02:03,999"), 134), /time_range/);
   assert.throws(() => captions.parseSrt(replay.replace("00:02:13,000", "00:02:08,000"), 134), /out_of_order/);
+});
+
+function retryFixture(t, options) {
+  let clock = now;
+  const waits = [], logs = [];
+  t.mock.method(Date, "now", () => clock);
+  t.mock.method(Math, "random", () => 0);
+  t.mock.method(globalThis, "setTimeout", (resolve, ms) => {
+    waits.push(ms);
+    clock += ms;
+    queueMicrotask(resolve);
+  });
+  for (const key of ["error", "info"]) t.mock.method(console, key, (...args) => logs.push(args.join(" ")));
+  const s = fixture(t, {episodes:[old], ...options});
+  s.rows.push(legacyRow());
+  return {s, waits, logs};
+}
+function unavailable(status = 429, after, details = []) {
+  return new Response(JSON.stringify({error:{message:"private provider text yt-secret", details}}),
+    {status, headers:after == null ? {} : {"retry-after":after}});
+}
+
+test("Gemini verification backs off in place without rerunning the video or reading captions twice", async t => {
+  const {s, waits, logs} = retryFixture(t, {contextErrors:[unavailable(), unavailable(503), unavailable()]});
+  assert.equal((await call(cron, single)).data.result, "ready");
+  assert.deepEqual(waits, [10000,20000,40000]);
+  assert.deepEqual([s.analyses,s.checks], [1,4]);
+  assert.equal(s.calls.filter(p => p === "/youtube/v3/captions/auto").length, 1);
+  assert.equal((await call(cron,single)).data.result, "skipped");
+  assert.equal(s.rows[0].report.captionRecheck.checked.evidence.kind, "ASR");
+  assert.doesNotMatch(logs.join(" "), /private|yt-secret|ABCDE_12345|last phrase/);
+});
+
+test("video and context retries honor provider minimums and never redo a completed stage", async t => {
+  const hint = {"@type":"type.googleapis.com/google.rpc.RetryInfo", retryDelay:"31.5s"};
+  const {s, waits} = retryFixture(t, {videoErrors:[unavailable(429,"12")],
+    contextErrors:[unavailable(429,"20",[hint])]});
+  assert.equal((await call(cron,single)).data.result, "ready");
+  assert.deepEqual(waits,[12000,31500]);
+  assert.deepEqual([s.analyses,s.checks],[2,2]);
+});
+test("HTTP date is respected even when a retry exceeds the usual context request timeout", async t => {
+  const next = new Date(now + 55000).toUTCString();
+  const {waits} = retryFixture(t, {contextErrors:[unavailable(429,next)]});
+  assert.equal((await call(cron,single)).data.result, "ready");
+  assert.deepEqual(waits,[Date.parse(next) - now]);
+});
+
+for (const [name, failures, expected] of [
+  ["forbidden", [unavailable(403)], []],
+  ["daily quota", [unavailable(429, null, [{"@type":"type.googleapis.com/google.rpc.QuotaFailure",
+    violations:[{quotaId:"GenerateRequestsPerDayPerProjectPerModel"}]}])], []],
+  ["deadline", [unavailable(429,"160")], []],
+  ["spent budget", [unavailable(429,"80"), unavailable(429,"90")], [80000]],
+  ["retry limit", Array.from({length:4}, () => unavailable()), [10000,20000,40000]]
+]) {
+  test("stop safely on " + name + " and keep unverified drafts private", async t => {
+    const {s, waits, logs} = retryFixture(t, {contextErrors:failures});
+    assert.equal((await call(cron,single)).data.result, "withheld");
+    assert.deepEqual(waits,expected);
+    assert.deepEqual([s.analyses,s.checks],[1,1+expected.length]);
+    const {captionRecheck,...original} = s.rows[0].report;
+    assert.equal(captionRecheck.checked, null);
+    assert.deepEqual(original, legacyRow().report);
+    assert.doesNotMatch(logs.join(" "), /private|yt-secret|ABCDE_12345|last phrase/);
+    assert.equal((await call(cron,single)).data.result, "skipped");
+  });
+}
+
+test("do not replay a successful response containing malformed JSON", async t => {
+  const {s, waits} = retryFixture(t, {contextErrors:[new Response("invalid JSON")]});
+  assert.equal((await call(cron,single)).data.result, "withheld");
+  assert.deepEqual([s.analyses,s.checks], [1,1]);
+  assert.deepEqual(waits, []);
+});
+test("the retry policy never retries Planning Center", async t => {
+  const fetch = t.mock.method(globalThis, "fetch", async () => unavailable());
+  t.mock.method(console, "error", () => {});
+  assert.equal((await call(cron,single)).code,503);
+  assert.equal(fetch.mock.callCount(),1);
 });
