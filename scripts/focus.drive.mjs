@@ -29,7 +29,7 @@ try {
   await p.waitForFunction(()=>window.__pf?.ui.serverStatus.engineConfigured);
   await act("open-account").click();
   await p.locator('[data-action=profile-tab][data-tab=guide]').click();
-  await p.fill("#influences","Example mentor, transitions");
+  await act("mentor-name").fill("Example mentor, transitions");
   await create("John 1:1-5");
   await p.locator("summary").filter({hasText:"Personal meditation"}).first().click();
   await p.fill("#private-meditation","DO NOT SEND");
@@ -300,9 +300,14 @@ try {
       verse:id==="faithful"?(reply==="badverse"?"Invented Scripture":"sample Scripture wording"):"",
       second:"",reason:"A <b>specific</b> test observation.",drill:"Trace the argument aloud.",test:"Can you repeat this unaided?"}));
     if (input.mode==="preaching-dna-1") for (const r of ratings) {
-      if (["A1","A2","A3","B2","C1"].includes(r.id) && input.passageText) r.verse="sample Scripture wording";
+      if (r.id==="D1") Object.assign(r,{level:reply==="short"?4:3,quote:reply==="wrongTitle"?"Unrelated":input.title,second:r.quote});
+      if (reply==="unfinished" && ["B3","D8"].includes(r.id)) r.level=1;
+      if (reply==="split" && r.id==="B3") Object.assign(r,{level:4,quote:"The opening",second:"of the manuscript."});
+      if (reply==="serious" && ["A2","A3","B4"].includes(r.id)) r.level=1;
+      if (["A1","A2","A3","A5","B2","C1"].includes(r.id) && input.passageText) r.verse="sample Scripture wording";
       if (reply==="concern" && r.id==="B3") r.level=2;
     }
+    if (reply==="error") return route.fulfill({status:429,json:{error:true,code:"rate_limit",text:"PRIVATE upstream"}});
     if (reply==="slow") await new Promise(r=>{unblock=r;received();});
     return route.fulfill({json:{text:JSON.stringify({ratings:reply==="partial"?ratings.slice(1):ratings})}});
   });
@@ -414,10 +419,30 @@ try {
   await guide();
   await p.locator("[data-preset] summary").click();
   await preset({dnaRubric:true,preserve:"PRIVATE warmth",watchFor:"PRIVATE repetition"});
+  const opt=p.locator('.guide-choice [value="dnaRubric"]');
+  await opt.waitFor();
+  assert.equal(await opt.isChecked(),false);
+  await opt.check();
   await act("guide-apply").click();
   assert.equal(await p.locator(".dna-standards > details").count(),5);
   assert.equal(await p.locator(".dna-standards details details").count(),34);
-  await field("influences").fill("Example preacher | Open with tension\nSecond mentor | Clarity");
+  await act("mentor-name").fill("Example preacher");
+  await act("mentor-skill").fill("Open with tension");
+  await act("mentor-add").click();
+  await p.locator('[data-action=mentor-name]').last().fill("Second mentor");
+  await p.locator('[data-action=mentor-skill]').last().fill("Clarity");
+  await act("mentor-add").click();
+  await p.locator('[data-action=mentor-name]').last().fill("Removed");
+  await p.locator('[data-action=mentor-remove]').last().click();
+  assert.equal((await getProfile()).influences,"Example preacher | Open with tension\nSecond mentor | Clarity");
+  for(const skill of ["Clarity and economy","Heart-level diagnosis","Pastoral care"])
+    assert.equal(await field("practiceSkill").getByText(skill,{exact:true}).count(),1);
+  for (const width of [320,390,768,1280]) {
+    await p.setViewportSize({width,height:844});
+    const size=await p.locator('[data-key="useProfile"]').boundingBox();
+    assert.ok(size.width>=20 && size.height>=20);
+    assert.ok(await p.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1),"Profile overflow "+width);
+  }
   await p.reload();
   assert.equal((await getProfile()).dnaRubric,true);
   assert.match((await getProfile()).influences,/Second mentor/);
@@ -427,12 +452,12 @@ try {
   await p.evaluate(()=>{const {state,render}=window.__pf;
     state.sermons.find(x=>x.id===state.activeId).title="The gift"; render();});
   await openReport();
-  const dnaSubmit=async (map=true)=>{
+  const dnaSubmit=async (map=true,complete=true)=>{
     await form.locator("[data-report-attempt]").selectOption("first");
     await act("report-focus").selectOption("D8");
     await form.locator("[data-report-self]").selectOption("3");
     if (map) await form.locator("[data-report-map]").check();
-    await form.locator("[data-report-complete]").check();
+    await form.locator("[data-report-complete]").setChecked(complete);
     await submit(); await saved();
   };
   reply="dna";
@@ -449,34 +474,124 @@ try {
   assert.throws(()=>reviewOptions({...request,criteria:request.criteria.concat(request.criteria[0])}));
   assert.throws(()=>reviewOptions({...request,criteria:request.criteria.map(c=>({...c,id:"E1"}))}));
   const totals=card.locator(".dna-score");
+  const overview=card.locator(".dna-overview");
+  assert.match(await overview.innerText(),/Foundational review passed/);
+  assert.equal(await card.locator(".dna-area").count(),4);
+  assert.equal(await card.locator(".dna-area[open]").count(),0);
+  assert.ok(await card.evaluate(el=>el.querySelector(".report-focus").getBoundingClientRect().top < el.querySelector(".dna-score").getBoundingClientRect().top));
   assert.match(await totals.innerText(),/63.8 \/ 85 points observed/);
   assert.match(await totals.innerText(),/Recording only/);
   assert.match(await card.locator(".dna-strength").innerText(),/Strength to preserve/);
   assert.match(await card.innerText(),/The gift · Confirmed complete/);
   assert.match(await card.locator(".report-focus").innerText(),/Conclusion and resolution/);
+  await card.locator('[data-area="B"] > summary').click();
   await row("B3").locator("summary").click();
   await row("B3").locator("[data-action=report-dispute]").click();
   assert.match(await totals.innerText(),/60.8 \/ 81 points observed/);
-  assert.match(await totals.innerText(),/Foundational review incomplete/);
+  assert.match(await overview.innerText(),/Foundational review incomplete/);
   await p.reload();await go("editor");await report.locator(":scope > summary").click();
   assert.match(await totals.innerText(),/60.8 \/ 81 points observed/);
-  await create("John 4:1-10"); await setWork(); await openReport();
+  assert.match(await overview.innerText(),/Disputed/);
+  await guide();
+  await memory.locator(":scope > summary").click();
+  await act("growth-filter").selectOption("Conclusion");
+  assert.match(await memory.textContent(),/Conclusion · 3\/4 · Effective/);
+  const newDraft=async n=>{
+    await create("John "+n+":1-10"); await setWork();
+    await p.evaluate(()=>{const {state,render}=window.__pf;
+      state.sermons.find(x=>x.id===state.activeId).title="The Gift";render();});
+    await openReport();
+  };
+  await newDraft(5);
+  reply="unfinished";await dnaSubmit(true,false);
+  assert.match(await overview.innerText(),/Foundational review incomplete/);
+  assert.doesNotMatch(await overview.innerText(),/Disputed|Review first/);
+  assert.match(await totals.innerText(),/79 points observed/);
+  for(const key of ["B3","D8"]) assert.match(await row(key).textContent(),/Unassessed/);
+  await newDraft(6);
+  reply="serious";await dnaSubmit();
+  const alert=await overview.innerText();
+  for(const phrase of ["Intent and context","Interpretive reasoning","Gospel integration"]) assert.ok(alert.includes(phrase));
+  assert.match(alert,/Theological concern requiring review/);
+  await newDraft(7);reply="split";await dnaSubmit();
+  assert.match(await row("B3").textContent(),/Unassessed/);
+  await newDraft(8);reply="wrongTitle";await dnaSubmit();
+  assert.match(await row("D1").textContent(),/Unassessed/);
+  await newDraft(9);reply="short";await dnaSubmit();
+  assert.match(await row("D1").textContent(),/4\/4/);
+  await newDraft(4);
+  reply="error";
+  await form.locator("[data-report-attempt]").selectOption("first");
+  await form.locator("[data-report-self]").selectOption("3");
+  const before=assessments.length;
+  await submit();await status.getByText(/rate-limiting/).waitFor();
+  assert.doesNotMatch(await status.innerText(),/PRIVATE/);
+  assert.equal(assessments.length,before+1);
+  assert.equal(await card.count(),0);
   reply="concern";
   await dnaSubmit(false);
-  assert.match(await totals.innerText(),/Review first.*Gospel clarity/);
-  assert.match(await totals.innerText(),/Foundational review incomplete/);
-  assert.match(await row("A1").innerText(),/Unassessed/);
+  assert.match(await overview.innerText(),/Review first.*Gospel clarity/);
+  assert.match(await overview.innerText(),/Foundational review incomplete/);
+  assert.match(await row("A1").textContent(),/Unassessed/);
+  assert.match(await row("A5").textContent(),/Unassessed/);
+  assert.match(await overview.innerText(),/Confirm the mapped passage/);
   assert.match(await card.locator(".report-focus").innerText(),/Gospel clarity/);
   for (const width of [320,390,768,1280]) {
     await p.setViewportSize({width,height:844});
     assert.ok(await p.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1),"DNA overflow "+width);
   }
-  await guide(); await p.locator('[data-key="useProfile"]').uncheck();
+  await act("configure-dna").click();
+  assert.equal(await act("mentor-skill").inputValue(),"Open with tension");
+  await p.locator('[data-key="useProfile"]').uncheck();
   await go("editor"); await report.locator(":scope > summary").click();
-  assert.match(await totals.innerText(),/Review first/);
+  assert.match(await overview.innerText(),/Review first/);
   assert.equal(await form.locator("[data-report-complete]").count(),0);
   console.log("PASS Preaching DNA, opt-in, weights, evidence, foundation checks, disputes, reload and privacy");
 
+  // Auth and storage isolation. Only the local scripts load, with no real accounts.
+  const auth=await browser.newPage();
+  auth.setDefaultTimeout(5000);
+  auth.on("pageerror",e=>errors.push(e.message));
+  await auth.route(/^https:/,r=>r.abort());
+  await auth.route("**/api/**",r=>r.fulfill({json:r.request().url().endsWith("/config") ?
+    {supabaseUrl:"stub",supabaseAnonKey:"mock"} : {}}));
+  await auth.addInitScript(()=>{
+    window.writes=[];
+    const session=id=>id ? {user:{id},access_token:"fixture"} : null;
+    window.supabase={createClient:()=>({
+      auth:{
+        getSession:async()=>({data:{session:session("first")}}),
+        onAuthStateChange(fn){ window.switchUser=id=>fn(id?"SIGNED_IN":"SIGNED_OUT",session(id)); },
+      },
+      from:()=>({
+        select(){return this;},eq(k,id){this.id=id;return this;},
+        async maybeSingle(){
+          const report={preachingProfile:{philosophy:"PRIVATE "+this.id},sermons:[{id:"sermon-"+this.id}]};
+          if(this.id==="slow") await new Promise(resolve=>window.releaseRead=resolve);
+          return {data:this.id.startsWith("empty")?null:{app_state:report}};
+        },
+        async upsert(row){window.writes.push(structuredClone(row));return {};},
+      }),
+    })};
+  });
+  await auth.goto("http://127.0.0.1:4173/app");
+  await auth.waitForFunction(()=>window.__pf?.state.preachingProfile.philosophy==="PRIVATE first");
+  await auth.evaluate(()=>window.switchUser(null));
+  assert.doesNotMatch(await auth.evaluate(()=>JSON.stringify(localStorage)),/PRIVATE first|sermon-first/);
+  assert.equal(await auth.evaluate(()=>window.__pf.state.sermons.length),0);
+  assert.equal(await auth.evaluate(()=>window.__pf.state.preachingProfile.philosophy),"");
+  await auth.evaluate(()=>window.switchUser("empty1"));
+  await auth.waitForFunction(()=>window.writes.length===1);
+  await auth.evaluate(()=>window.switchUser("slow"));
+  await auth.waitForFunction(()=>!!window.releaseRead);
+  await auth.evaluate(()=>window.switchUser("empty2"));
+  await auth.waitForFunction(()=>window.writes.length===2);
+  await auth.evaluate(()=>window.releaseRead());
+  const result=await auth.evaluate(()=>({writes:window.writes,profile:window.__pf.state.preachingProfile,sermons:window.__pf.state.sermons}));
+  assert.deepEqual(result.writes.map(row=>row.user_id),["empty1","empty2"]);
+  assert.doesNotMatch(JSON.stringify(result),/PRIVATE|sermon-first|sermon-slow/);
+  await auth.close();
+  console.log("PASS passive sign-out, empty accounts and a stale account read");
   assert.deepEqual(errors,[]);
   console.log("PASS search focus, responsive layout, self-rating, exact quotes, history, privacy and manuscript integrity");
 } finally { await browser.close(); }
