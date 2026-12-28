@@ -2,7 +2,7 @@
 const ROOT = "https://youtube.googleapis.com/youtube/v3/";
 const MAX_BYTES = 1500000;
 const MAX_SECONDS = 7200;
-const MAX_FINAL_OVERRUN = 10; // seconds of caption display time beyond the replay
+const REPLAY_TAIL_SECONDS = 10;
 
 function captionsConfigured(env) {
   return !!(env.YOUTUBE_CLIENT_ID && env.YOUTUBE_CLIENT_SECRET && env.YOUTUBE_REFRESH_TOKEN &&
@@ -94,8 +94,7 @@ function parseSrt(srt, duration) {
     return Number(m[1]) * 3600 + Number(m[2]) * 60 + Number(m[3]) + Number(m[4]) / 1000;
   };
   const cues = [];
-  const blocks = srt.replace(/\r\n?/g, "\n").trim().split(/\n[ \t]*\n+/);
-  for (const [i, block] of blocks.entries()) {
+  for (const block of srt.replace(/\r\n?/g, "\n").trim().split(/\n[ \t]*\n+/)) {
     const [index, line, ...body] = block.split("\n");
     if (!/^\d+$/.test(index.trim()) || !line) throw new CaptionFailure("cue_structure");
     const pair = line.trim().split(/\s+-->\s+/);
@@ -105,13 +104,14 @@ function parseSrt(srt, duration) {
       .replace(/&#39;|&apos;/g, "'").replace(/&quot;/g, '"').replace(/\s+/g, " ").trim();
     if (!text) throw new CaptionFailure("empty_text");
     if (start < (cues.at(-1)?.start ?? 0)) throw new CaptionFailure("out_of_order");
-    // The final caption can outlast a cut-off replay. Never move a start
-    // or let clipping hide an invalid original span or a large overrun.
-    const allowance = i === blocks.length - 1 ? MAX_FINAL_OVERRUN : 1;
+    // Rolling captions can overlap the cutoff. Bound both sides of the
+    // replay tail by time, regardless of which cue is last in the file.
     if (start >= duration) throw new CaptionFailure("start_outside");
-    if (end > duration + allowance) throw new CaptionFailure("time_range");
+    if (end > duration + REPLAY_TAIL_SECONDS) throw new CaptionFailure("time_range");
     if (end <= start) throw new CaptionFailure("nonpositive_duration");
     if (end - start > 30) throw new CaptionFailure("long_cue");
+    if (end > duration + 1 && start < duration - REPLAY_TAIL_SECONDS)
+      throw new CaptionFailure("time_range_early_start");
     if (text.length > 800) throw new CaptionFailure("long_text");
     cues.push({ start, end: Math.min(end, duration), text });
   }
