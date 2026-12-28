@@ -1246,3 +1246,23 @@ test("only eligible labels can be selected, even if a caption includes a fake ID
   }
   assert.deepEqual(index.contextIds("P1","P2"), ["P3"]);
 });
+
+test("each Gemini schema limits all passage choices before generation", async t => {
+  const s = fixture(t);
+  const original = globalThis.fetch;
+  const schemas = [];
+  t.mock.method(globalThis, "fetch", async (url, options) => {
+    if (new URL(url).hostname === "generativelanguage.googleapis.com") {
+      schemas.push(JSON.parse(options.body).generationConfig.responseJsonSchema.properties);
+    }
+    return original(url, options);
+  });
+  assert.equal(await run(env, now), "ready");
+  const [video, context] = schemas;
+  for (const slot of ["strength", "growth"]) {
+    assert.deepEqual(video[slot].properties.passageId.enum, ["P1","P3","P4"]);
+    assert.deepEqual(context[slot].properties.passageId.enum, [videoPick[slot].passageId]);
+  }
+  assert.deepEqual(context.contextPassageId.enum, ["P4"]);
+  assert.deepEqual([s.analyses,s.checks], [1,1]);
+});
