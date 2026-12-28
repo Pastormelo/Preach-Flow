@@ -32,7 +32,7 @@ const start=(ref,date,style)=>{
 };
 try {
   const script=readFileSync("src/app.js","utf8");
-  w.eval(script+'\nwindow.qa={practiceEvidence,profileSummaryLines,getActive,librarySearchText,guessImportMeta,buildSharePayload,SHARE_KINDS,normalizeSermon,elapsed,timeAdvice,ui,render,phaseNoteText,manuscriptPhaseDef};');
+  w.eval(script+'\nwindow.qa={initSupabase,accountKey,LAST_OWNER,mentorRow,saveMentors,reportResult,practiceEvidence,profileSummaryLines,getActive,librarySearchText,guessImportMeta,buildSharePayload,SHARE_KINDS,normalizeSermon,elapsed,timeAdvice,ui,render,phaseNoteText,manuscriptPhaseDef};');
   // Let the initial status and Bible picker requests settle before simulating input.
   await new Promise(resolve=>setImmediate(resolve));
   const qa=w.qa;
@@ -104,6 +104,32 @@ try {
   samples.at(-1).craftReviews[0].version="manuscript-1";
   assert.equal(qa.practiceEvidence("Transitions").samples.length,1);
   samples.splice(0,samples.length,...original);
+  const host=d.createElement("div");
+  host.innerHTML=qa.mentorRow("Example | Ask a question");
+  const technique=host.querySelector("textarea[data-action=mentor-skill]");
+  assert.equal(technique.value,"Ask a question");
+  technique.value="Ask a question\nthen pause";
+  qa.saveMentors(host);
+  assert.equal(w.__pf.state.preachingProfile.influences,"Example | Ask a question then pause");
+  const row={id:"D1",level:4,label:"Title",quote:"Title",second:"Body <example>",test:"Try <another> passage"};
+  host.innerHTML=qa.reportResult({}, {rows:[row],focus:row.id,version:"manuscript-1",when:0},"");
+  assert.deepEqual([...host.querySelectorAll(".report-focus blockquote")].map(el=>el.textContent),[row.quote,row.second]);
+  assert.ok(host.querySelector("[data-criterion]").textContent.includes(row.test));
+  const config={supabaseUrl:"stub",supabaseAnonKey:"stub"};
+  let session=null;
+  w.supabase={createClient:()=>({
+    auth:{getSession:async()=>({data:{session}}),onAuthStateChange(){}},
+    from:()=>({select(){return this},eq(){return this},maybeSingle:async()=>({error:{message:"offline"}})})
+  })};
+  w.localStorage.setItem(qa.LAST_OWNER,"expired");
+  w.localStorage.setItem(qa.accountKey("expired"),"private");
+  w.localStorage.setItem(qa.accountKey("current"),JSON.stringify({view:"library"}));
+  await qa.initSupabase(config);
+  assert.equal(w.localStorage.getItem(qa.accountKey("expired")),null);
+  assert.equal(w.localStorage.getItem(qa.LAST_OWNER),null);
+  session={user:{id:"current"},access_token:"fixture"};
+  await qa.initSupabase(config);
+  assert.equal(w.__pf.state.view,"library");
   assert.deepEqual(errors,[]);
   console.log("PASS sermon workflow, private writing, all share payloads, notes, timers, imports, search, logos and rehearsal.");
 }finally{await new Promise(resolve=>setImmediate(resolve));w.close();}
