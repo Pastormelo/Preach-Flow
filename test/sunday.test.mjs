@@ -107,7 +107,12 @@ function fixture(t, { episodes = [ep], type = "Person", speakers = 1, result = r
       return json([row]);
     }
     assert.equal(u.searchParams.get("owner_id"), "eq." + env.PREACHFLOW_COACH_USER_ID);
-    const matches = state.rows.filter(row => [...u.searchParams].every(([k,v]) => !v.startsWith("eq.") || v === "eq." + row[k]));
+    const matches = state.rows.filter(row => [...u.searchParams].every(([k,v]) => {
+      const value = k.split(/->>?/).reduce((part, name) => part?.[name], row);
+      if (v === "is.null") return value === undefined;
+      if (v === "not.is.null") return value !== undefined;
+      return !v.startsWith("eq.") || v === "eq." + value;
+    }));
     if (options.method === "PATCH") matches.forEach(row => Object.assign(row,JSON.parse(options.body)));
     return json(matches);
   });
@@ -293,3 +298,74 @@ test("no rejected video draft is returned when the independent check fails",asyn
   assert.equal(JSON.stringify(data).includes(report.strength.quote),false);
   assert.equal(s.checks,1);
 });
+
+const single = { ...env, SUNDAY_COACH_RECHECK: "120:ABCDE_12345" };
+const cron = { authorization: "Bearer scheduled" };
+const old = { ...ep, attributes: { ...ep.attributes, published_to_library_at: new Date(now - 14*86400000).toISOString() } };
+const legacyRow = () => ({ owner_id: env.PREACHFLOW_COACH_USER_ID, episode_id: ep.id,
+  video_id: "ABCDE_12345", attempts: 3, status: "ready", report: { ...report, pilotReview: { raw: "private" } } });
+
+test("one explicit recheck wins, preserves the original and serves only verified feedback", async t => {
+  const s = fixture(t, { episodes: [{...ep,id:"121",attributes:{...ep.attributes,library_video_url:"https://youtu.be/12345678901"}},old],
+    user:env.PREACHFLOW_COACH_USER_ID });
+  s.rows.push(legacyRow());
+  const results = await Promise.all([call(cron,single),call(cron,single)]);
+  assert.deepEqual(results.map(r=>r.data.result).sort(),["ready","skipped"]);
+  assert.equal((await call(cron,single)).data.result,"skipped");
+  assert.equal(s.checks,1);
+  assert.equal(s.analyses,1);
+  assert.equal(s.rows.length,1);
+  assert.ok(!s.calls.some(p=>p.includes("/121/")));
+  const original = structuredClone(s.rows[0]);
+  delete original.report.captionRecheck;
+  assert.deepEqual(original,legacyRow());
+  const {data} = await call({"x-preachflow-auth":"session"});
+  assert.equal(data.reports[0].report.growth.seconds,70);
+  assert.equal(data.reports[0].report.evidence.context.seconds,121);
+  assert.doesNotMatch(JSON.stringify(data),/private|captionRecheck|pilotReview|last phrase/);
+});
+test("recheck cannot run anonymously, with weekly analysis enabled, or on malformed targets",async t=>{
+  const s=fixture(t);
+  assert.equal((await call({},single)).code,401);
+  assert.equal((await call({authorization:"Bearer other"},single)).code,401);
+  assert.equal((await call(cron,{...single,SUNDAY_COACH_ANALYZE:"true"})).code,503);
+  for (const bad of ["true","120","120:short","*:ABCDE_12345"]) {
+    assert.equal((await call(cron,{...env,SUNDAY_COACH_RECHECK:bad})).code,503);
+  }
+  assert.equal(s.calls.length,0);
+});
+test("recheck needs an existing unchecked report with matching owner, episode and video",async t=>{
+  const s=fixture(t,{episodes:[old]});
+  for (const patch of [{owner_id:"other"},{episode_id:"121"},{video_id:"12345678901"},{status:"processing"},
+    {report:{evidence:{version:1}}},{report:{captionRecheck:{status:"processing"}}}]) {
+    s.rows[0]={...legacyRow(),...patch};
+    assert.equal((await call(cron,single)).data.result,"skipped");
+  }
+  assert.ok(s.calls.every(p=>p.endsWith("sunday_reports")));
+});
+for (const [reason,options] of Object.entries({
+  episode: {episodes:[{...ep,id:"121"}]},
+  video: {episodes:[{...old,attributes:{...old.attributes,library_video_url:"https://youtu.be/12345678901"}}]},
+  speakers: {speakers:2}, type: {type:"Guest"}
+})) {
+  test("recheck refuses a mismatch: "+reason,async t=>{
+    const s=fixture(t,options);
+    s.rows.push(legacyRow());
+    assert.equal((await call(cron,single)).data.result,"no_match");
+    assert.deepEqual(s.rows,[legacyRow()]);
+    assert.ok(!s.calls.includes("/token"));
+  });
+}
+for (const [reason,options] of Object.entries({private:{privacy:"private"},missing:{tracks:[]},unsupported:{checked:null}})) {
+  test("recheck retains prior feedback and stops after failure: "+reason,async t=>{
+    const s=fixture(t,{episodes:[old],user:env.PREACHFLOW_COACH_USER_ID,...options});
+    s.rows.push(legacyRow());
+    assert.equal((await call(cron,single)).data.result,"withheld");
+    assert.equal((await call(cron,single)).data.result,"skipped");
+    assert.equal(s.analyses,reason==="unsupported"?1:0);
+    const {data}=await call({"x-preachflow-auth":"session"});
+    assert.equal(data.reports[0].report.growth.seconds,report.growth.seconds);
+    assert.doesNotMatch(JSON.stringify(data),/captionRecheck|pilotReview/);
+    assert.equal(s.rows[0].report.captionRecheck.checked,null);
+  });
+}

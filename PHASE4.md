@@ -45,6 +45,14 @@ The UI keeps successful reads for three minutes in memory. Failed reads can retr
 5. A waiting result can mean inaccessible video, missing captions, provider timeout or insufficient evidence. Check the fixed stage label in logs (captions, video or context). Check visibility, model support and quota. No feedback is generated from a description. Missing links are checked again on subsequent runs. A unique row and expiring claim limit repeated work. Waiting reviews have a six-hour cooldown, three total attempts and the same seven-day discovery window. A crashed worker can be reclaimed after 15 minutes. A provider may still bill an interrupted attempt.
 6. To pause new processing remove SUNDAY_COACH_ANALYZE and redeploy. To hide reports too, remove SUNDAY_COACH_ENABLED. Reports remain in the dedicated table until deleted by an administrator or by account deletion. To reprocess a corrected recording after inspection, pause the job and remove only its specific owner and episode row before re-enabling. Editing a video link alone never overwrites an existing report.
 
+## One-time caption check for an earlier pilot report
+
+Leave SUNDAY_COACH_RECHECK unset for normal discovery. For an approved recheck, keep weekly analysis off and set SUNDAY_COACH_RECHECK to the Planning Center episode ID and YouTube video ID, separated by a colon. Use the exact pair already stored on the enabled owner's ready report. Redeploy and run the existing authenticated cron once. A scheduled tick can also start this check. Enabling weekly analysis at the same time blocks both modes.
+
+The target must still match a published video among the latest ten items on the configured channel. Only this mode relaxes the seven-day age limit. The job checks the speaker, public visibility and captions as usual and never falls back to a newer episode. It can incur the same provider charges as a new review. No change to the database schema is needed.
+
+The original report stays in place. An atomic update inside the private report claims the check once. The app selects the new feedback only after verification. The job logs only a fixed outcome. A skipped result means the target has no eligible unchecked report. A no_match result means the feed or speaker no longer matches. A withheld result preserves the original feedback. A timeout can leave the check marked processing. Neither failure retries automatically. Remove SUNDAY_COACH_RECHECK and redeploy after the test. Inspect the result before considering another attempt.
+
 ## YouTube authorization before analysis
 
 Discovery and existing report reads work without new credentials. Leave SUNDAY_COACH_ANALYZE off until the channel owner approves access and a pilot is scheduled. A Gemini API key cannot download YouTube caption tracks.
