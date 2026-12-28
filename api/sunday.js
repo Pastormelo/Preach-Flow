@@ -134,19 +134,21 @@ async function claim(db, owner, episode, now) {
     "PATCH", { ...lease, attempts: existing.attempts + 1 }))[0];
 }
 
-const momentSchema = {
+// Constrain the model before generation and verify every choice again locally.
+// Build a fresh schema per request so IDs cannot leak between recordings.
+const momentSchema = ids => ({
   type: "object", required: ["passageId", "feedback"],
-  properties: { passageId: { type: "string" }, feedback: { type: "string" } }
-};
+  properties: { passageId: { type: "string", enum: ids }, feedback: { type: "string" } }
+});
 // Leave the evidence optional for an unusable recording. validate() requires
 // every field before any coaching can be saved.
-const reportSchema = {
+const reportSchema = ids => ({
   type: "object", required: ["usable"],
   properties: {
-    usable: { type: "boolean" }, strength: momentSchema, growth: momentSchema,
+    usable: { type: "boolean" }, strength: momentSchema(ids), growth: momentSchema(ids),
     skill: { type: "string", enum: SKILLS }, exercise: { type: "string" }, question: { type: "string" }
   }
-};
+});
 
 function validate(report) {
   if (!report || typeof report !== "object" || Array.isArray(report)) {
@@ -279,7 +281,7 @@ async function review(env, videoId, prior, track, index, deadline) {
     "Explain how one moment helped listeners grasp the passage and why. Identify one specific opportunity in another.",
     "Consider faithful exposition, gospel clarity, transitions, delivery, and concrete application. Avoid speculative audience reactions.",
     focus, "Pick one skill: " + SKILLS.join(", ") + ". Give one five-minute rehearsal exercise for the next sermon and a question to answer in the preacher's own words. No rewritten sermon.",
-    'Return only JSON shaped as {"usable":true,"strength":{"passageId":"","feedback":""},"growth":{"passageId":"","feedback":""},"skill":"","exercise":"","question":""}.',
+    "For usable video return JSON with usable true, strength and growth (each with passageId and feedback), skill, exercise and question. Use exactly the ID printed beside each selected passage.",
     "Maximum characters: feedback 550, exercise 380, question 240."
   ].join("\n");
   const captionsPayload = JSON.stringify({ captions: index.lines });
@@ -289,7 +291,7 @@ async function review(env, videoId, prior, track, index, deadline) {
       ...(track.cues.at(-1).end >= 1800 ? { videoMetadata: { fps: 0.5 } } : {}) },
     { text: prompt },
     { text: captionsPayload }
-  ], reportSchema, deadline), index);
+  ], reportSchema(index.ids), deadline), index);
 }
 
 async function generate(env, stage, parts, schema, deadline) {
@@ -335,7 +337,8 @@ async function checkContext(env, draft, track, index, deadline) {
   if (!eligible.length) throw new VerificationFailure("no_context_passage");
   const checkSchema = { type: "object", required: ["decision"], properties: {
     decision: { type: "string", enum: ["supported", "revised", "withhold"] },
-    strength: momentSchema, growth: momentSchema, contextPassageId: { type: "string", enum: eligible },
+    strength: momentSchema([draft.strength.passageId]), growth: momentSchema([draft.growth.passageId]),
+    contextPassageId: { type: "string", enum: eligible },
     exercise: { type: "string" }, question: { type: "string" }
   } };
   // Separate request, no media or model-generated timing hints. Caption text is ephemeral.
