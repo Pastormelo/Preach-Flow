@@ -462,3 +462,16 @@ test("a final ASR overrun still requires both reviews and preserves the one-shot
   assert.equal(captionRecheck.checked.evidence.kind, "ASR");
   assert.equal(captionRecheck.checked.growth.seconds, 70);
 });
+
+test("clip overlapping rolling captions in the last ten seconds, preserving every start and word", () => {
+  const replay = srt.replace("00:02:10,000 --> 00:02:13,000", "00:02:09,000 --> 00:02:16,500")
+    + "\n\n7\n00:02:13,000 --> 00:02:19,000\nFinal words.";
+  const cues = captions.parseSrt(replay, 134);
+  assert.deepEqual(cues.slice(-2), [
+    {start:129, end:134, text:"This last phrase stays out of storage."},
+    {start:133, end:134, text:"Final words."}
+  ]);
+  assert.throws(() => captions.parseSrt(replay.replace("00:02:16,500", "00:02:24,001"), 134), /time_range/);
+  assert.throws(() => captions.parseSrt(replay.replace("00:02:09,000", "00:02:03,999"), 134), /time_range/);
+  assert.throws(() => captions.parseSrt(replay.replace("00:02:13,000", "00:02:08,000"), 134), /out_of_order/);
+});
