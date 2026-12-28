@@ -1054,3 +1054,74 @@ test("PR52: explicit prompt block sanitizes unknown block reasons and preserves 
     assert.equal(captionRecheck.status, "withheld");
   }
 });
+
+const longQuote = "Beloved friends today we remember the extraordinary gift of mercy we received when Jesus came to bring us home and gave his life for every one of us";
+const longDraft = { ...report, strength: { ...report.strength, quote: longQuote } };
+const longVerdict = { ...verdict, strength: { ...verdict.strength, quote: longQuote } };
+const longSrt = srt.replace("When the sun sets tonight", longQuote.split(" when ")[0])
+  .replace("the door will still be open.", "when " + longQuote.split(" when ")[1]);
+
+test("a 28-word recheck verifies the full evidence and saves only a short unique replay excerpt", async t => {
+  assert.equal(longQuote.split(" ").length, 28);
+  const s = fixture(t, { result: longDraft, checked: longVerdict, captions: longSrt, episodes: [old] });
+  s.rows.push(legacyRow());
+  assert.equal((await call(cron, single)).data.result, "ready");
+  const saved = s.rows[0].report.captionRecheck.checked;
+  assert.equal(saved.strength.seconds, 20);
+  assert.equal(saved.strength.quote, longQuote.split(" ").slice(0, 20).join(" "));
+  assert.equal(saved.strength.feedback, verdict.strength.feedback);
+  assert.equal(s.analyses, 1);
+  assert.equal(s.checks, 1);
+  assert.equal((await call(cron, single)).data.result, "skipped");
+});
+
+test("shortening never hides invented text, ambiguous evidence or a speaker change", () => {
+  const check = (text, draft = longDraft) => captions.verifyMoments(
+    { cues: captions.parseSrt(text, 134) }, draft, longVerdict);
+  assert.throws(() => check(longSrt.replace("one of us", "someone else")), e => e.reason === "caption_not_found");
+  assert.throws(() => check(longSrt, report), e => e.reason === "draft_mismatch");
+  assert.throws(() => check(longSrt.replace("every one", ">> every one")), e => e.reason === "caption_span_rejected");
+  assert.throws(() => check(longSrt.replace(contextQuote, longQuote)), e => e.reason === "caption_ambiguous");
+});
+
+test("short excerpts keep late negation and use its actual caption time, or withhold", () => {
+  const check = quote => captions.verifyMoments({ cues: [
+    { start: 10, end: 14, text: quote.split(" ").slice(0, 8).join(" ") },
+    { start: 14, end: 19, text: quote.split(" ").slice(8).join(" ") },
+    { start: 30, end: 34, text: report.growth.quote }, { start: 40, end: 44, text: contextQuote }
+  ] }, { ...report, strength: { quote } }, { ...verdict, strength: { quote } });
+  const q = longQuote.replace("every one of us", "not just the strong");
+  const result = check(q);
+  assert.equal(result.strength.seconds, 14);
+  assert.match(result.strength.quote, /not just the strong$/);
+  assert.throws(() => check(q.replace("Beloved", "Never")), e => e.reason === "word_count");
+});
+
+test("replay windows must be unique even when the complete quote is unique", () => {
+  const tokens = longQuote.split(" ");
+  const check = duplicates => captions.verifyMoments({ cues: [
+    { start: 10, end: 14, text: longQuote },
+    { start: 30, end: 34, text: report.growth.quote }, { start: 40, end: 44, text: contextQuote },
+    ...duplicates.map((text, i) => ({ start: 60 + i * 10, end: 64 + i * 10, text }))
+  ] }, longDraft, longVerdict);
+  const prefix = tokens.slice(0, 20).join(" ");
+  assert.equal(check([prefix]).strength.quote, tokens.slice(-20).join(" "));
+  assert.throws(() => check([tokens.slice(0, -1).join(" "), tokens.slice(1).join(" ")]),
+    e => e.reason === "word_count");
+});
+
+test("growth and context checks retain the three minute window before and after shortening", () => {
+  const check = (start, next, isGrowth) => captions.verifyMoments({ cues: [
+    { start: 1, end: 5, text: report.strength.quote },
+    { start: 10, end: 14, text: isGrowth ? contextQuote : report.growth.quote },
+    { start, end: next, text: "beloved friends today we remember the extraordinary gift" },
+    { start: next, end: next + 6, text: "of mercy we received when Jesus came to bring us home and gave his life for not just the strong" }
+  ] }, { ...report, growth: { quote: isGrowth ? q : report.growth.quote } },
+  { ...verdict, growth: { quote: isGrowth ? q : report.growth.quote }, contextQuote: isGrowth ? contextQuote : q });
+  const q = longQuote.replace("every one of us", "not just the strong");
+  for (const isGrowth of [true, false]) {
+    const key = isGrowth ? "growth" : "context";
+    assert.equal(check(186, 190, isGrowth)[key].seconds, 190);
+    assert.throws(() => check(187, 191, isGrowth), e => e.reason === "context_distance");
+  }
+});

@@ -257,7 +257,7 @@ function verifyMoments(track, draft, verdict) {
     }
     const keys = words(quote).map(w => w.key);
     const unique = new Set(keys).size;
-    if (keys.length < 8 || keys.length > 20 || unique < 4) {
+    if (keys.length < 8 || keys.length > 40 || unique < 4) {
       throw new VerificationFailure("word_count", "slot=" + slot + " words=" + keys.length + " unique=" + unique);
     }
     const matches = (list, i) => keys.every((key, j) => list[i+j]?.key === key);
@@ -314,22 +314,54 @@ function verifyMoments(track, draft, verdict) {
   const strength = locate("strength", verdict.strength?.quote, draft.strength.quote);
   const growth = locate("growth", verdict.growth?.quote, draft.growth.quote);
   const context = locate("context", verdict.contextQuote);
-  const all = [strength, growth, context].sort((a, b) => a.startSource - b.startSource || a.startIdx - b.startIdx);
-  for (let i = 1; i < all.length; i++) {
-    const prev = all[i - 1], curr = all[i];
-    const disjointTokens = curr.startIdx > prev.endIdx && curr.startSource > prev.endSource;
-    const separatedInTime = curr.startTime >= prev.endTime;
-    const distinctOverlappingCues = curr.firstCue > prev.lastCue && curr.startTime > prev.startTime;
-    if (!disjointTokens || (!separatedInTime && !distinctOverlappingCues)) {
-      throw new VerificationFailure("overlap", "pair=" + prev.slot[0] + "_" + curr.slot[0]);
+  function verifyPlacement(strength, growth, context) {
+    const all = [strength, growth, context].sort((a, b) => a.startSource - b.startSource || a.startIdx - b.startIdx);
+    for (let i = 1; i < all.length; i++) {
+      const prev = all[i - 1], curr = all[i];
+      const disjointTokens = curr.startIdx > prev.endIdx && curr.startSource > prev.endSource;
+      const separatedInTime = curr.startTime >= prev.endTime;
+      const distinctOverlappingCues = curr.firstCue > prev.lastCue && curr.startTime > prev.startTime;
+      if (!disjointTokens || (!separatedInTime && !distinctOverlappingCues)) {
+        throw new VerificationFailure("overlap", "pair=" + prev.slot[0] + "_" + curr.slot[0]);
+      }
+    }
+    const deltaSec = Math.abs(context.startTime - growth.startTime);
+    if (deltaSec > 180) {
+      throw new VerificationFailure("context_distance", "delta_sec=" + Math.round(deltaSec));
     }
   }
-  const deltaSec = Math.abs(context.startTime - growth.startTime);
-  if (deltaSec > 180) {
-    throw new VerificationFailure("context_distance", "delta_sec=" + Math.round(deltaSec));
+
+  // Validate the entire claim first. A shorter replay link must never conceal
+  // a fabricated tail, a speaker change, overlap or a distant context quote.
+  verifyPlacement(strength, growth, context);
+  function excerpt(moment) {
+    const span = tokens.slice(moment.startIdx, moment.endIdx + 1);
+    if (span.length <= 20) return moment;
+    // Keep negatives and qualifiers with surrounding words. Prefer the
+    // original start, then the ending, then interior windows in source order.
+    const anchors = span.flatMap(({ key }, i) =>
+      /^(?:no|not|never|none|neither|nor|nothing|nobody|nowhere|without|cannot|unless|except|only|but|instead|rather|if|untrue|false|.*n't)$/.test(key) ? [i] : []);
+    const last = span.length - 20;
+    const starts = [0, last, ...Array.from({ length: last - 1 }, (_, i) => i + 1)];
+    for (const start of starts) {
+      if (anchors.some(i => start > Math.max(0, i - 2) || start + 20 <= Math.min(span.length - 1, i + 2))) continue;
+      const window = span.slice(start, start + 20);
+      if (new Set(window.map(w => w.key)).size < 4) continue;
+      try {
+        // Reuse the same uniqueness and timing checks. Keep the exact
+        // caption punctuation, and derive the link from the new first cue.
+        const candidate = locate(moment.slot, window.map(w => w.key).join(" "), moment.quote);
+        if (candidate.startIdx === window[0].idx && candidate.endIdx === window.at(-1).idx) return candidate;
+      } catch (error) {
+        if (!(error instanceof VerificationFailure) || error.reason !== "caption_ambiguous") throw error;
+      }
+    }
+    throw new VerificationFailure("word_count", "slot=" + moment.slot + " words=" + span.length);
   }
+  const excerpts = [strength, growth, context].map(excerpt);
+  verifyPlacement(...excerpts);
   const publicMoment = ({ seconds, quote }) => ({ seconds, quote });
-  return { strength: publicMoment(strength), growth: publicMoment(growth), context: publicMoment(context) };
+  return Object.fromEntries(excerpts.map(m => [m.slot, publicMoment(m)]));
 }
 
 module.exports = { captionsConfigured, loadCaptions, parseSrt, formatCaptionTrack, verifyMoments, VerificationFailure };
