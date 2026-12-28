@@ -68,7 +68,7 @@ function fixture(t, { episodes = [ep], type = "Person", speakers = 1, result = r
         return json({items:tracks});
       }
       assert.equal(u.searchParams.get("tfmt"),"srt");
-      return new Response(captions);
+      return typeof captions === "function" ? captions() : new Response(captions);
     }
     if (u.hostname === "generativelanguage.googleapis.com") {
       assert.ok(!/yt-refresh|yt-secret|yt-access|server-only|do not transmit|Sunday \| Speaker/.test(options.body));
@@ -387,3 +387,38 @@ test("an unsupported caption kind stays ineligible", async t => {
   assert.equal(s.analyses + s.checks, 0);
   assert.ok(!s.calls.includes("/youtube/v3/captions/forced"));
 });
+
+function denied(reason) {
+  const body = JSON.stringify({error:{message:"private",errors:[{reason}]}});
+  return () => new Response(body, {status:403, headers:{"content-length":String(body.length),"content-type":"application/json"}});
+}
+for (const [diagnostic, body] of [
+  ["download 403 quota", denied("quotaExceeded")],
+  ["download 403 forbidden", denied("forbidden")],
+  ["download 403 http", denied("private error with yt-secret")],
+  ["download 500 http", () => new Response("private response", {status:500})],
+  ["download 0 transport", () => { throw Error("private URL and yt-secret"); }],
+  ["download 0 timeout", () => { throw new DOMException("private URL", "TimeoutError"); }],
+  ["download 200 size", () => new Response(srt, {headers:{"content-length":"1500001"}})],
+  ["validate 200 cue_structure", "private response"],
+  ["validate 200 empty_text", srt.replace("When the sun sets tonight","<i></i>")],
+  ["validate 200 time_range", srt.replace("00:02:13","00:12:13")],
+  ["validate 200 coverage", srt.split("\r\n\r\n")[0]],
+  ["tracks 200 no_track", null]
+]) {
+  test("caption diagnostic is private and specific: " + diagnostic, async t => {
+    const logs = [];
+    t.mock.method(console, "error", (...args) => logs.push(args.join(" ")));
+    const s = fixture(t, { episodes:[old], captions:body, ...(body === null ? {tracks:[]} : {}) });
+    s.rows.push(legacyRow());
+    const {data} = await call(cron, single);
+    assert.deepEqual(data, {result:"withheld"});
+    assert.equal(s.analyses + s.checks, 0);
+    assert.deepEqual(logs, ["[sunday] caption_failure " + diagnostic, "[sunday] captions review_unavailable"]);
+    const { captionRecheck, ...original } = s.rows[0].report;
+    assert.deepEqual(original, legacyRow().report);
+    assert.deepEqual(Object.keys(captionRecheck).sort(), ["checked", "id", "status"]);
+    assert.equal(captionRecheck.checked, null);
+    assert.equal((await call(cron, single)).data.result, "skipped");
+  });
+}
