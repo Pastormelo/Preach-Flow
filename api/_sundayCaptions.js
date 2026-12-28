@@ -430,7 +430,7 @@ function passageIndex(track) {
     }
     return eligible;
   }
-  return { lines, resolve, contextIds, size: offered.size };
+  return { lines, resolve, contextIds, ids: [...offered.keys()], size: offered.size };
 }
 
 function formatCaptionTrack(track) {
