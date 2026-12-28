@@ -181,11 +181,22 @@ function formatTimestamp(sec) {
 
 function formatCaptionTrack(track) {
   const lines = [];
+  // Pack adjacent speech into short timestamped groups for both prompts.
+  // Verification still uses the unchanged, precise cue track.
+  let groupStart = -Infinity;
   track.cues.forEach((c, i) => {
     if (c.boundary) {
       lines.push(c.boundary === "speaker" ? "[speaker_change]" : "[unknown_speech]");
     }
-    if (c.nonSpeech || !c.text) return;
+    if (c.nonSpeech || !c.text) {
+      groupStart = -Infinity;
+      return;
+    }
+    if (!c.boundary && c.start - groupStart < 10 && c.start - track.cues[i - 1].end <= 4) {
+      lines[lines.length - 1] += " " + c.text;
+      return;
+    }
+    groupStart = c.start;
     lines.push("[" + i + "|" + formatTimestamp(c.start) + "] " + c.text);
   });
   return lines;
