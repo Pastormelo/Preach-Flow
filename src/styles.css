@@ -8302,3 +8302,26 @@ body {
 .sunday-history,.sunday-history .sunday-card { border-top:1px solid var(--pf-line) }
 .sunday-coach a { display:block; min-height:44px; padding:10px 0; color:var(--pf-acc-text); text-underline-offset:4px }
 .sunday-practice { border-inline-start:3px solid var(--pf-acc-text); margin:20px 0; padding-inline-start:14px }
+
+/* Preaching DNA. A short summary stays visible above the optional evidence. */
+.dna-standards, .dna-score, .dna-intro { margin-block: 16px; line-height: 1.55; overflow-wrap: anywhere; }
+.dna-standards details, .dna-total { border-top: 1px solid var(--pf-line); }
+.dna-standards summary, .dna-total {
+  display: flex; align-items: baseline; gap: 10px; padding: 12px 0; min-height: 44px;
+}
+.dna-standards summary { cursor: pointer; font-weight: 600; list-style: none; }
+.dna-standards summary::-webkit-details-marker { display: none; }
+.dna-standards summary::before { content: "+"; color: var(--pf-acc-text); width: 1em; flex: none; }
+.dna-standards details[open] > summary::before { content: "−"; }
+.dna-standards summary b, .dna-total b {
+  margin-left: auto; flex: none; font-variant-numeric: tabular-nums; color: var(--pf-acc-text); font-size: .9em;
+}
+.dna-standards details details { padding-inline: clamp(6px, 2vw, 20px); background: var(--pf-sunk); }
+.dna-standards details p { margin: 0; padding-bottom: 14px; }
+.dna-score, .dna-intro { padding: clamp(14px,3vw,24px); border: 1px solid var(--pf-line); border-radius: 12px; }
+.dna-score .dna-alert { border-inline-start: 3px solid var(--pf-warn); padding-inline-start: 12px; }
+.guide-settings #influences { min-height: 12rem; }
+@media(max-width: 480px) {
+  .dna-total { display: grid; gap: 3px; }
+  .dna-total b { margin-left: 0; }
+}
