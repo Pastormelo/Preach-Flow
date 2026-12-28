@@ -86,7 +86,8 @@ async function fetchTrack(env, videoId, deadline, diagnostic) {
   return { kind: track.snippet.trackKind === "asr" ? "ASR" : track.snippet.trackKind, cues: parseSrt(srt, duration) };
 }
 
-const NON_SPEECH = /(?:\[\s*(?:music|applause|laughter|cheering|singing|inaudible|silence|crosstalk|__)\s*\]|\(\s*(?:music|applause|laughter|cheering|singing|inaudible|silence)\s*\)|♪+)/gi;
+const AMBIENT_MARKER = /(?:\[\s*(?:music|applause|laughter|cheering|singing|silence)\s*\]|\(\s*(?:music|applause|laughter|cheering|singing|silence)\s*\)|♪+)/gi;
+const BOUNDARY_SPLIT = /\s*(>{2,}|\[\s*(?:inaudible|crosstalk|unclear|unintelligible|_+)\s*\]|\(\s*(?:inaudible|crosstalk|unclear|unintelligible)\s*\))\s*/gi;
 
 class VerificationFailure extends Error {
   constructor(reason, detail = "") {
@@ -117,7 +118,7 @@ function parseSrt(srt, duration) {
   };
   const cues = [];
   let speechCount = 0;
-  let pendingBreak = false;
+  let pendingBoundary = null;
   for (const block of srt.replace(/^\uFEFF/, "").replace(/\r\n?/g, "\n").trim().split(/\n[ \t]*\n+/)) {
     const [index, line, ...body] = block.split("\n");
     if (!/^\d+$/.test(index.trim()) || !line) throw new CaptionFailure("cue_structure");
@@ -137,24 +138,30 @@ function parseSrt(srt, duration) {
       throw new CaptionFailure("time_range_early_start");
     if (decoded.length > 800) throw new CaptionFailure("long_text");
     const clampedEnd = Math.min(end, duration);
-    const hadNonSpeech = NON_SPEECH.test(decoded);
-    NON_SPEECH.lastIndex = 0;
-    const segments = decoded.split(/\s*>{2,}\s*/);
+    const hadAmbient = AMBIENT_MARKER.test(decoded);
+    AMBIENT_MARKER.lastIndex = 0;
+    const parts = decoded.split(BOUNDARY_SPLIT);
     let addedSpeech = false;
-    for (let i = 0; i < segments.length; i++) {
-      if (i > 0) pendingBreak = true;
-      const cleaned = segments[i].replace(NON_SPEECH, " ").replace(/\s+/g, " ").trim();
+    let hadUnknown = false;
+    for (let i = 0; i < parts.length; i++) {
+      if (i % 2 === 1) {
+        const kind = /^>{2,}$/.test(parts[i]) ? "speaker" : "unknown";
+        if (kind === "unknown") hadUnknown = true;
+        pendingBoundary = pendingBoundary === "unknown" || kind === "unknown" ? "unknown" : "speaker";
+        continue;
+      }
+      const cleaned = parts[i].replace(AMBIENT_MARKER, " ").replace(/\s+/g, " ").trim();
       if (!cleaned) continue;
-      const cue = pendingBreak
-        ? { start, end: clampedEnd, text: cleaned, speakerBreak: true }
+      const cue = pendingBoundary
+        ? { start, end: clampedEnd, text: cleaned, boundary: pendingBoundary }
         : { start, end: clampedEnd, text: cleaned };
       cues.push(cue);
       speechCount++;
       addedSpeech = true;
-      pendingBreak = false;
+      pendingBoundary = null;
     }
     if (!addedSpeech) {
-      if (!hadNonSpeech) throw new CaptionFailure("empty_text");
+      if (!hadAmbient && !hadUnknown) throw new CaptionFailure("empty_text");
       cues.push({ start, end: clampedEnd, text: "", nonSpeech: true });
     }
   }
@@ -175,6 +182,9 @@ function formatTimestamp(sec) {
 function formatCaptionTrack(track) {
   const lines = [];
   track.cues.forEach((c, i) => {
+    if (c.boundary) {
+      lines.push(c.boundary === "speaker" ? "[speaker_change]" : "[unknown_speech]");
+    }
     if (c.nonSpeech || !c.text) return;
     lines.push("[" + i + "|" + formatTimestamp(c.start) + "] " + c.text);
   });
@@ -187,7 +197,8 @@ function words(text) {
 }
 
 // Never use a model timestamp to break a tie. Match contiguous words, even across cue boundaries,
-// while never bridging across speaker-change markers.
+// while never bridging across speaker-change or unknown-speech boundaries and never counting
+// duplicated rolling-caption text as independent moments.
 function verifyMoments(track, draft, verdict) {
   if (!verdict || typeof verdict !== "object" || Array.isArray(verdict)) {
     throw new VerificationFailure("invalid_structure");
@@ -198,13 +209,44 @@ function verifyMoments(track, draft, verdict) {
   }
   let turn = 0;
   let idx = 0;
+  let nextSource = 0;
   const tokens = [];
+  let prevCue = null;
+  let prevCueTokens = [];
   track.cues.forEach((c, cueIndex) => {
-    if (c.speakerBreak) turn++;
-    if (c.nonSpeech || !c.text) return;
-    for (const w of words(c.text)) {
-      tokens.push({ ...w, c, cueIndex, turn, idx: idx++ });
+    if (c.boundary) {
+      turn++;
+      prevCue = null;
+      prevCueTokens = [];
     }
+    if (c.nonSpeech || !c.text) return;
+    const cueWords = words(c.text);
+    let overlap = 0;
+    if (prevCue && c.start < prevCue.end && cueWords.length && prevCueTokens.length) {
+      const maxOverlap = Math.min(prevCueTokens.length, cueWords.length);
+      for (let k = maxOverlap; k >= 2; k--) {
+        let same = true;
+        for (let j = 0; j < k; j++) {
+          if (prevCueTokens[prevCueTokens.length - k + j].key !== cueWords[j].key) {
+            same = false;
+            break;
+          }
+        }
+        if (same) {
+          overlap = k;
+          break;
+        }
+      }
+    }
+    const currCueTokens = cueWords.map((w, j) => {
+      const sourcePos = j < overlap
+        ? prevCueTokens[prevCueTokens.length - overlap + j].sourcePos
+        : nextSource++;
+      return { ...w, c, cueIndex, turn, idx: idx++, sourcePos };
+    });
+    tokens.push(...currCueTokens);
+    prevCue = c;
+    prevCueTokens = currCueTokens;
   });
   function locate(slot, quote, original) {
     if (typeof quote !== "string" || !quote.trim()) {
@@ -232,7 +274,11 @@ function verifyMoments(track, draft, verdict) {
       rawHits++;
       const span = tokens.slice(i, i + keys.length);
       if (span.at(-1).c.end - span[0].c.start > 45 ||
-          span.some((w, j) => j && (w.turn !== span[j-1].turn || w.c.start - span[j-1].c.end > 4))) continue;
+          span.some((w, j) => j && (
+            w.turn !== span[j-1].turn ||
+            w.sourcePos <= span[j-1].sourcePos ||
+            w.c.start - span[j-1].c.end > 4
+          ))) continue;
       hits.push(span);
     }
     if (!hits.length) {
@@ -258,6 +304,8 @@ function verifyMoments(track, draft, verdict) {
       endTime: last.c.end,
       startIdx: first.idx,
       endIdx: last.idx,
+      startSource: first.sourcePos,
+      endSource: last.sourcePos,
       firstCue: first.cueIndex,
       lastCue: last.cueIndex,
       quote: exact
@@ -266,10 +314,10 @@ function verifyMoments(track, draft, verdict) {
   const strength = locate("strength", verdict.strength?.quote, draft.strength.quote);
   const growth = locate("growth", verdict.growth?.quote, draft.growth.quote);
   const context = locate("context", verdict.contextQuote);
-  const all = [strength, growth, context].sort((a, b) => a.startIdx - b.startIdx);
+  const all = [strength, growth, context].sort((a, b) => a.startSource - b.startSource || a.startIdx - b.startIdx);
   for (let i = 1; i < all.length; i++) {
     const prev = all[i - 1], curr = all[i];
-    const disjointTokens = curr.startIdx > prev.endIdx;
+    const disjointTokens = curr.startIdx > prev.endIdx && curr.startSource > prev.endSource;
     const separatedInTime = curr.startTime >= prev.endTime;
     const distinctOverlappingCues = curr.firstCue > prev.lastCue && curr.startTime > prev.startTime;
     if (!disjointTokens || (!separatedInTime && !distinctOverlappingCues)) {

@@ -895,3 +895,162 @@ test("transient context timeout logs timeout diagnostic and stays retryable for 
   assert.equal(s.analyses, 2);
   assert.equal(s.checks, 2);
 });
+
+for (const marker of ["[inaudible]", "[crosstalk]", "[__]"]) {
+  test("PR52: never verify across " + marker, async t => {
+    const s = fixture(t, { captions: srt.replace("will still", "will " + marker + " still") });
+    assert.equal(await run(env, now), "waiting");
+    assert.equal(s.rows[0].report, undefined);
+  });
+}
+test("PR52: an inaudible cue between two clear cues breaks the excerpt", async t => {
+  const gap = "00:00:23,000 --> 00:00:23,500\n[inaudible]\n\n8\n00:00:23,500";
+  const s = fixture(t, { captions: srt.replace("00:00:23,000 --> 00:00:25", gap + " --> 00:00:25") });
+  assert.equal(await run(env, now), "waiting");
+  assert.equal(s.rows[0].report, undefined);
+});
+test("PR52: shifted versions of a rolling caption cannot corroborate each other", async t => {
+  const g = "Today we bring a meal to the neighbor across the street";
+  const c = "bring a meal to the neighbor across the street who lost his job";
+  const s = fixture(t, {
+    captions: srt.replace(report.growth.quote, g).replace(contextQuote, c)
+      .replace("00:02:01,000 --> 00:02:05,000", "00:01:12,500 --> 00:01:17,000"),
+    result: { ...report, growth: { ...report.growth, quote: g } },
+    checked: { ...verdict, growth: { ...verdict.growth, quote: g }, contextQuote: c }
+  });
+  assert.equal(await run(env, now), "waiting");
+  assert.equal(s.rows[0].report, undefined);
+});
+test("PR52: a provider safety block must not rerun the video on the next scheduled check", async t => {
+  const blocked = () => json({ promptFeedback: { blockReason: "SAFETY" } });
+  const s = fixture(t, { contextErrors: [blocked(), blocked()] });
+  assert.equal(await run(env, now), "waiting");
+  await run(env, now + 86400000);
+  assert.equal(s.analyses, 1);
+  assert.equal(s.rows[0].report, undefined);
+});
+test("PR52: unrecognized provider finish codes stay out of diagnostics", async t => {
+  const logs = [];
+  for (const k of ["info", "error"]) t.mock.method(console, k, (...args) => logs.push(args.join(" ")));
+  fixture(t, { contextErrors: [json({ candidates: [{ finishReason: "PRIVATE_TEST_VALUE" }] })] });
+  assert.equal(await run(env, now), "waiting");
+  assert.doesNotMatch(logs.join("\n"), /PRIVATE_TEST_VALUE/);
+  assert.match(logs.join("\n"), /finish_reason finish=UNKNOWN/);
+});
+
+test("PR52: unknown-speech and speaker boundaries appear in both model inputs while valid quotes on either side pass", async t => {
+  const seen = { video: null, context: null };
+  const beforeQ = "Love came down into our darkness before the quiet break";
+  const afterQ = "God met us in grace when we could not climb up";
+  const cQuote = "Take a meal to the neighbor across the street today";
+  const midBoundarySrt = buildTimedSrt([
+    [5, 9, "Opening reading from the Gospel of John."],
+    [20, 26, beforeQ + " [inaudible] " + afterQ],
+    [60, 64, "&gt;&gt; " + cQuote],
+    [90, 94, "This last phrase stays out of storage."],
+  ]);
+  const distinctSrt = buildTimedSrt([
+    [5, 9, "Opening reading from the Gospel of John."],
+    [20, 25, beforeQ],
+    [25.2, 26.0, "[inaudible]"],
+    [26.2, 32.0, afterQ],
+    [60, 64, "&gt;&gt; " + cQuote],
+    [90, 94, "This last phrase stays out of storage."],
+  ]);
+  const s = fixture(t, {
+    captions: distinctSrt,
+    result: {
+      ...report,
+      strength: { seconds: 20, quote: beforeQ, feedback: "Clear opening." },
+      growth: { seconds: 26, quote: afterQ, feedback: "Unpack this further." },
+    },
+    checked: {
+      ...verdict,
+      strength: { quote: beforeQ, feedback: "Clear opening." },
+      growth: { quote: afterQ, feedback: "Concrete application followed shortly." },
+      contextQuote: cQuote,
+    },
+  });
+  const baseFetch = globalThis.fetch;
+  t.mock.method(globalThis, "fetch", async (url, options) => {
+    if (new URL(url).hostname === "generativelanguage.googleapis.com") {
+      const parsed = JSON.parse(options.body);
+      if (parsed.contents[0].parts[0].fileData) seen.video = JSON.parse(parsed.contents[0].parts[2].text).captions;
+      else seen.context = JSON.parse(parsed.contents[0].parts[1].text).captions;
+    }
+    return baseFetch(url, options);
+  });
+  assert.equal(await run(env, now), "ready");
+  assert.equal(s.rows[0].report.strength.seconds, 20);
+  assert.equal(s.rows[0].report.growth.seconds, 26);
+  assert.equal(s.rows[0].report.evidence.context.seconds, 60);
+  assert.ok(seen.video.includes("[unknown_speech]") && seen.video.includes("[speaker_change]"));
+  assert.deepEqual(seen.context, seen.video);
+  // Also confirm mid-cue [inaudible] splits into [unknown_speech] in formatted captions.
+  const midFormatted = captions.formatCaptionTrack({ cues: captions.parseSrt(midBoundarySrt, 100) });
+  assert.ok(midFormatted.includes("[unknown_speech]"));
+});
+
+test("PR52: overlapping cues with independent text pass while rolling prefix reuse is rejected", () => {
+  const { parseSrt, verifyMoments } = captions;
+  const sQ = "When the sun sets tonight the door will still be open";
+  const gQ = "Today we bring a meal to the neighbor across the street";
+  const freshC = "Then on Tuesday evening we visited the hospital room together";
+  const rolledThenFresh = parseSrt(buildTimedSrt([
+    [5, 9, "Opening reading."],
+    [20, 25, sQ],
+    [70.0, 74.0, gQ],
+    [72.5, 78.0, "across the street " + freshC],
+    [95, 99, "Closing prayer."],
+  ]), 105);
+  // Excerpt wholly after the rolled prefix passes cleanly.
+  const ok = verifyMoments({ cues: rolledThenFresh },
+    { strength: { quote: sQ }, growth: { quote: gQ } },
+    { decision: "revised", strength: { quote: sQ, feedback: "Good." }, growth: { quote: gQ, feedback: "Good." }, contextQuote: freshC }
+  );
+  assert.deepEqual([ok.growth.seconds, ok.context.seconds], [70, 72]);
+
+  // Excerpt including the rolled prefix overlaps the same underlying spoken span and is rejected.
+  const overlappingC = "across the street Then on Tuesday evening we visited the hospital";
+  assert.throws(() => verifyMoments({ cues: rolledThenFresh },
+    { strength: { quote: sQ }, growth: { quote: gQ } },
+    { decision: "revised", strength: { quote: sQ, feedback: "Good." }, growth: { quote: gQ, feedback: "Good." }, contextQuote: overlappingC }
+  ), err => err.reason === "overlap");
+});
+
+test("PR52: explicit prompt block sanitizes unknown block reasons and preserves one-shot recheck while missing candidates stay retryable", async t => {
+  // 1. Unknown blockReason is sanitized to UNKNOWN and terminal (no next-day video rerun).
+  {
+    const logs = [];
+    for (const k of ["info", "error"]) t.mock.method(console, k, (...args) => logs.push(args.join(" ")));
+    const s = fixture(t, { contextErrors: [json({ promptFeedback: { blockReason: "SECRET_BLOCK_TOKEN" } })] });
+    assert.equal(await run(env, now), "waiting");
+    assert.equal(s.rows[0].attempts, 3);
+    assert.equal(await run(env, now + 86400000), "skipped");
+    assert.equal(s.analyses, 1);
+    const joined = logs.join("\n");
+    assert.match(joined, /review_failure context prompt_blocked block=UNKNOWN/);
+    assert.doesNotMatch(joined, /SECRET_BLOCK_TOKEN/);
+  }
+
+  // 2. Genuinely empty candidate list without blockReason stays retryable.
+  {
+    const s = fixture(t, { contextErrors: [json({ candidates: [] })] });
+    assert.equal(await run(env, now), "waiting");
+    assert.equal(s.rows[0].attempts, 1);
+    assert.equal(await run(env, now + 86400000), "ready");
+    assert.equal(s.analyses, 2);
+  }
+
+  // 3. One-shot recheck preserves original report and locks out repeats on explicit safety block.
+  {
+    const s = fixture(t, { episodes: [old], contextErrors: [json({ promptFeedback: { blockReason: "SAFETY" } })] });
+    s.rows.push(legacyRow());
+    assert.equal((await call(cron, single)).data.result, "withheld");
+    assert.equal((await call(cron, single)).data.result, "skipped");
+    assert.equal(s.analyses, 1);
+    const { captionRecheck, ...original } = s.rows[0].report;
+    assert.deepEqual(original, legacyRow().report);
+    assert.equal(captionRecheck.status, "withheld");
+  }
+});
