@@ -8,41 +8,80 @@ function captionsConfigured(env) {
     /^UC[\w-]{22}$/.test(env.YOUTUBE_CHANNEL_ID || ""));
 }
 
+// Only internal labels and numeric HTTP status may reach the log. Never log
+// the exception, URL, response body, track ID, credentials or caption text.
+class CaptionFailure extends Error {}
+
+// Distinguish quota and access failures even if both have status 403.
+async function httpReason(res) {
+  try {
+    const bytes = Number(res.headers.get("content-length"));
+    if (bytes > 0 && bytes <= 16384 && res.headers.get("content-type")?.includes("application/json")) {
+      const reason = (await res.json())?.error?.errors?.[0]?.reason;
+      if (["quotaExceeded", "dailyLimitExceeded", "rateLimitExceeded"].includes(reason)) return "quota";
+      if (["forbidden", "insufficientPermissions"].includes(reason)) return "forbidden";
+      if (reason === "couldNotConvert") return "conversion";
+      if (reason === "captionNotFound") return "missing_track";
+    }
+  } catch { /* Keep the HTTP status even if the error body is unreadable. */ }
+  return "http";
+}
+
 async function loadCaptions(env, videoId, deadline) {
-  if (!captionsConfigured(env) || !/^[\w-]{11}$/.test(videoId)) throw Error("Caption settings");
-  async function read(url, options, raw = false) {
+  const diagnostic = { stage: "settings", status: 0 };
+  try {
+    return await fetchTrack(env, videoId, deadline, diagnostic);
+  } catch (error) {
+    const reason = error instanceof CaptionFailure ? error.message :
+      error?.name === "TimeoutError" ? "timeout" : "transport";
+    console.error("[sunday] caption_failure", diagnostic.stage, diagnostic.status, reason);
+    throw Error("Captions unavailable");
+  }
+}
+
+async function fetchTrack(env, videoId, deadline, diagnostic) {
+  if (!captionsConfigured(env) || !/^[\w-]{11}$/.test(videoId)) throw new CaptionFailure("configuration");
+  async function read(stage, url, options) {
+    diagnostic.stage = stage;
+    diagnostic.status = 0;
     const remaining = deadline - Date.now();
-    if (remaining < 1) throw Error("Caption deadline");
+    if (remaining < 1) throw new CaptionFailure("deadline");
     const res = await fetch(url, { ...options, redirect: "error", cache: "no-store",
       signal: AbortSignal.timeout(Math.min(remaining, 7000)) });
-    if (!res.ok || Number(res.headers.get("content-length")) > MAX_BYTES) throw Error("Caption request");
+    diagnostic.status = Number.isInteger(res.status) ? res.status : 0;
+    if (!res.ok) throw new CaptionFailure(await httpReason(res));
+    if (Number(res.headers.get("content-length")) > MAX_BYTES) throw new CaptionFailure("size");
     const bytes = await res.arrayBuffer();
-    if (bytes.byteLength > MAX_BYTES) throw Error("Caption size");
+    if (bytes.byteLength > MAX_BYTES) throw new CaptionFailure("size");
     const text = new TextDecoder().decode(bytes);
-    return raw ? text : JSON.parse(text);
+    if (stage === "download") return text;
+    try { return JSON.parse(text); } catch { throw new CaptionFailure("invalid_json"); }
   }
-  const auth = await read("https://oauth2.googleapis.com/token", { method: "POST",
+  const auth = await read("oauth", "https://oauth2.googleapis.com/token", { method: "POST",
     body: new URLSearchParams({ grant_type: "refresh_token", client_id: env.YOUTUBE_CLIENT_ID,
       client_secret: env.YOUTUBE_CLIENT_SECRET, refresh_token: env.YOUTUBE_REFRESH_TOKEN }) });
-  if (!auth.access_token) throw Error("Caption authorization");
-  const get = (path, query, raw) => read(ROOT + path + "?" + new URLSearchParams(query),
-    { headers: { Authorization: "Bearer " + auth.access_token } }, raw);
-  const videos = await get("videos", { part: "snippet,status,contentDetails", id: videoId });
-  const video = videos.items?.find(v => v.id === videoId);
+  if (!auth?.access_token) throw new CaptionFailure("missing_token");
+  const get = (stage, path, query) => read(stage, ROOT + path + "?" + new URLSearchParams(query),
+    { headers: { Authorization: "Bearer " + auth.access_token } });
+  const videos = await get("video", "videos", { part: "snippet,status,contentDetails", id: videoId });
+  if (!Array.isArray(videos?.items)) throw new CaptionFailure("invalid_response");
+  const video = videos.items.find(v => v.id === videoId);
   if (!video || video.snippet?.channelId !== env.YOUTUBE_CHANNEL_ID ||
       video.status?.privacyStatus !== "public" || video.snippet.liveBroadcastContent !== "none")
-    throw Error("Ineligible recording");
+    throw new CaptionFailure("ineligible");
   const time = /^PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?$/.exec(video.contentDetails?.duration);
   const duration = time && Number(time[1] || 0)*3600 + Number(time[2] || 0)*60 + Number(time[3] || 0);
-  if (!duration || duration > MAX_SECONDS) throw Error("Unsupported duration");
-  const tracks = await get("captions", { part: "snippet", videoId });
+  if (!duration || duration > MAX_SECONDS) throw new CaptionFailure("duration");
+  const tracks = await get("tracks", "captions", { part: "snippet", videoId });
   // YouTube also returns lowercase "asr" for public auto-generated tracks.
+  if (!Array.isArray(tracks?.items)) throw new CaptionFailure("invalid_response");
   const available = tracks.items.filter(({id, snippet: s}) => id && s?.videoId === videoId &&
     s.status === "serving" && s.isDraft === false && /^en(-|$)/i.test(s.language) &&
     ["standard", "ASR", "asr"].includes(s.trackKind) && (!s.audioTrackType || s.audioTrackType === "primary" || s.audioTrackType === "unknown"));
   const track = available.find(t => t.snippet.trackKind === "standard") || available[0];
-  if (!track) throw Error("No English captions");
-  const srt = await get("captions/" + encodeURIComponent(track.id), { tfmt: "srt" }, true);
+  if (!track) throw new CaptionFailure("no_track");
+  const srt = await get("download", "captions/" + encodeURIComponent(track.id), { tfmt: "srt" });
+  diagnostic.stage = "validate";
   return { kind: track.snippet.trackKind === "asr" ? "ASR" : track.snippet.trackKind, cues: parseSrt(srt, duration) };
 }
 
@@ -50,25 +89,29 @@ function parseSrt(srt, duration) {
   const stamp = /^(\d{2}):([0-5]\d):([0-5]\d)[,.](\d{3})$/;
   const seconds = value => {
     const m = stamp.exec(value);
-    if (!m) throw Error("Invalid time");
+    if (!m) throw new CaptionFailure("timestamp");
     return Number(m[1]) * 3600 + Number(m[2]) * 60 + Number(m[3]) + Number(m[4]) / 1000;
   };
   const cues = [];
   for (const block of srt.replace(/\r\n?/g, "\n").trim().split(/\n[ \t]*\n+/)) {
     const [index, line, ...body] = block.split("\n");
-    if (!/^\d+$/.test(index.trim()) || !line) throw Error("Invalid cue");
+    if (!/^\d+$/.test(index.trim()) || !line) throw new CaptionFailure("cue_structure");
     const pair = line.trim().split(/\s+-->\s+/);
-    if (pair.length !== 2) throw Error("Invalid timing");
+    if (pair.length !== 2) throw new CaptionFailure("timing");
     const [start, end] = pair.map(seconds);
     const text = body.join(" ").replace(/<[^>]*>/g, "").replace(/&amp;/g, "&")
       .replace(/&#39;|&apos;/g, "'").replace(/&quot;/g, '"').replace(/\s+/g, " ").trim();
-    if (!text || start < (cues.at(-1)?.start ?? 0) || start >= duration || end <= start ||
-        end > duration + 1 || end - start > 30 || text.length > 800) throw Error("Bad caption");
+    if (!text) throw new CaptionFailure("empty_text");
+    if (start < (cues.at(-1)?.start ?? 0)) throw new CaptionFailure("out_of_order");
+    if (start >= duration || end > duration + 1) throw new CaptionFailure("time_range");
+    if (end <= start) throw new CaptionFailure("nonpositive_duration");
+    if (end - start > 30) throw new CaptionFailure("long_cue");
+    if (text.length > 800) throw new CaptionFailure("long_text");
     cues.push({ start, end, text });
   }
   // Don't accept an isolated excerpt as if we had checked the whole message.
   if (cues.length < 3 || cues[0].start > 180 || duration - cues.at(-1).end > 180 ||
-      cues.some((c, i) => i && c.start - cues[i-1].end > 180)) throw Error("Incomplete captions");
+      cues.some((c, i) => i && c.start - cues[i-1].end > 180)) throw new CaptionFailure("coverage");
   return cues;
 }
 
