@@ -35,8 +35,16 @@ const channel = {channelId:env.YOUTUBE_CHANNEL_ID, liveBroadcastContent:"none"};
 const track = { videoId:"ABCDE_12345", isDraft:false, status:"serving", language:"en-US", trackKind:"ASR" };
 const json = o => new Response(JSON.stringify(o));
 function fixture(t, { episodes = [ep], type = "Person", speakers = 1, result = report, user = "other", checked = verdict, captions = srt,
-  contextErrors = [], videoErrors = [],
+  contextErrors = [], videoErrors = [], mockTime = true, duration = "PT2M14S",
   video = channel, privacy = "public", tracks = [{id:"auto",snippet:track}] } = {}) {
+  if (mockTime) {
+    let time = now;
+    t.mock.method(Date, "now", () => time);
+    t.mock.method(globalThis, "setTimeout", (resolve, ms) => {
+      time += ms;
+      queueMicrotask(resolve);
+    });
+  }
   const state = { rows: [], analyses: 0, checks: 0, calls: [] };
   t.mock.method(globalThis, "fetch", async (url, options) => {
     const u = new URL(url);
@@ -62,7 +70,7 @@ function fixture(t, { episodes = [ep], type = "Person", speakers = 1, result = r
       assert.equal(options.redirect, "error");
       if (u.pathname.endsWith("/videos")) {
         assert.equal(u.searchParams.get("id"), "ABCDE_12345");
-        return json({items:[{id:"ABCDE_12345",snippet:video, status:{privacyStatus:privacy},contentDetails:{duration:"PT2M14S"}}]});
+        return json({items:[{id:"ABCDE_12345",snippet:video, status:{privacyStatus:privacy},contentDetails:{duration}}]});
       }
       if (u.pathname.endsWith("/captions")) {
         assert.equal(u.searchParams.get("videoId"), "ABCDE_12345");
@@ -112,6 +120,7 @@ function fixture(t, { episodes = [ep], type = "Person", speakers = 1, result = r
     assert.equal(u.searchParams.get("owner_id"), "eq." + env.PREACHFLOW_COACH_USER_ID);
     const matches = state.rows.filter(row => [...u.searchParams].every(([k,v]) => {
       const value = k.split(/->>?/).reduce((part, name) => part?.[name], row);
+      if (v.startsWith("lte.")) return value != null && value <= v.slice(4);
       if (v === "is.null") return value === undefined;
       if (v === "not.is.null") return value !== undefined;
       return !v.startsWith("eq.") || v === "eq." + value;
@@ -321,6 +330,8 @@ test("one explicit recheck wins, preserves the original and serves only verified
   assert.ok(!s.calls.some(p=>p.includes("/121/")));
   const original = structuredClone(s.rows[0]);
   delete original.report.captionRecheck;
+  assert.equal(original.video_checkpoint, null);
+  delete original.video_checkpoint;
   assert.deepEqual(original,legacyRow());
   const {data} = await call({"x-preachflow-auth":"session"});
   assert.equal(data.reports[0].report.growth.seconds,70);
@@ -490,7 +501,7 @@ function retryFixture(t, options) {
     queueMicrotask(resolve);
   });
   for (const key of ["error", "info"]) t.mock.method(console, key, (...args) => logs.push(args.join(" ")));
-  const s = fixture(t, {episodes:[old], ...options});
+  const s = fixture(t, {episodes:[old], mockTime:false, ...options});
   s.rows.push(legacyRow());
   return {s, waits, logs};
 }
@@ -502,7 +513,7 @@ function unavailable(status = 429, after, details = []) {
 test("Gemini verification backs off in place without rerunning the video or reading captions twice", async t => {
   const {s, waits, logs} = retryFixture(t, {contextErrors:[unavailable(), unavailable(503), unavailable()]});
   assert.equal((await call(cron, single)).data.result, "ready");
-  assert.deepEqual(waits, [10000,20000,40000]);
+  assert.deepEqual(waits, [65000,10000,20000,40000]);
   assert.deepEqual([s.analyses,s.checks], [1,4]);
   assert.equal(s.calls.filter(p => p === "/youtube/v3/captions/auto").length, 1);
   assert.equal((await call(cron,single)).data.result, "skipped");
@@ -515,14 +526,14 @@ test("video and context retries honor provider minimums and never redo a complet
   const {s, waits} = retryFixture(t, {videoErrors:[unavailable(429,"12")],
     contextErrors:[unavailable(429,"20",[hint])]});
   assert.equal((await call(cron,single)).data.result, "ready");
-  assert.deepEqual(waits,[12000,31500]);
+  assert.deepEqual(waits,[12000,65000,31500]);
   assert.deepEqual([s.analyses,s.checks],[2,2]);
 });
 test("HTTP date is respected even when a retry exceeds the usual context request timeout", async t => {
-  const next = new Date(now + 55000).toUTCString();
+  const next = new Date(now + 120000).toUTCString();
   const {waits} = retryFixture(t, {contextErrors:[unavailable(429,next)]});
   assert.equal((await call(cron,single)).data.result, "ready");
-  assert.deepEqual(waits,[Date.parse(next) - now]);
+  assert.deepEqual(waits,[65000, Date.parse(next) - now - 65000]);
 });
 
 for (const [name, failures, expected] of [
@@ -536,7 +547,7 @@ for (const [name, failures, expected] of [
   test("stop safely on " + name + " and keep unverified drafts private", async t => {
     const {s, waits, logs} = retryFixture(t, {contextErrors:failures});
     assert.equal((await call(cron,single)).data.result, "withheld");
-    assert.deepEqual(waits,expected);
+    assert.deepEqual(waits,[65000,...expected]);
     assert.deepEqual([s.analyses,s.checks],[1,1+expected.length]);
     const {captionRecheck,...original} = s.rows[0].report;
     assert.equal(captionRecheck.checked, null);
@@ -550,7 +561,7 @@ test("do not replay a successful response containing malformed JSON", async t =>
   const {s, waits} = retryFixture(t, {contextErrors:[new Response("invalid JSON")]});
   assert.equal((await call(cron,single)).data.result, "withheld");
   assert.deepEqual([s.analyses,s.checks], [1,1]);
-  assert.deepEqual(waits, []);
+  assert.deepEqual(waits, [65000]);
 });
 test("the retry policy never retries Planning Center", async t => {
   const fetch = t.mock.method(globalThis, "fetch", async () => unavailable());
@@ -597,8 +608,8 @@ test("both initial video assessment and independent context review receive index
   assert.match(bodies.video.contents[0].parts[1].text, /directly from the supplied caption track/i);
   const videoCaptions = JSON.parse(bodies.video.contents[0].parts[2].text).captions;
   assert.equal(videoCaptions[0], "[0|0:00] Before we start, here is the reading.");
-  assert.equal(videoCaptions[1], "[1|0:20] When the sun sets tonight");
-  assert.equal(videoCaptions[3], "[3|1:10] " + report.growth.quote);
+  assert.equal(videoCaptions[1], "[1|0:20] " + report.strength.quote);
+  assert.equal(videoCaptions[2], "[3|1:10] " + report.growth.quote);
 
   // Stage 2 receives the same indexed timestamped captions and zero model-generated timing hints.
   const ctxEvidence = JSON.parse(bodies.context.contents[0].parts[1].text);
@@ -854,7 +865,7 @@ test("deterministic verification failures stop paid video reprocessing while tra
     assert.equal(s.rows[0].attempts, 1);
     assert.match(logs.join("\n"), /\[sunday\] run_waiting context quota_exhausted retryable/);
     assert.equal(await run(env, now + 86400000), "ready");
-    assert.equal(s.analyses, 2);
+    assert.equal(s.analyses, 1);
     assert.equal(s.checks, 2);
   }
 });
@@ -892,7 +903,7 @@ test("transient context timeout logs timeout diagnostic and stays retryable for 
   assert.match(joined, /\[sunday\] review_failure context timeout ms=\d+/);
   assert.match(joined, /\[sunday\] run_waiting context timeout retryable/);
   assert.equal(await run(env, now + 86400000), "ready");
-  assert.equal(s.analyses, 2);
+  assert.equal(s.analyses, 1);
   assert.equal(s.checks, 2);
 });
 
@@ -1039,7 +1050,7 @@ test("PR52: explicit prompt block sanitizes unknown block reasons and preserves 
     assert.equal(await run(env, now), "waiting");
     assert.equal(s.rows[0].attempts, 1);
     assert.equal(await run(env, now + 86400000), "ready");
-    assert.equal(s.analyses, 2);
+    assert.equal(s.analyses, 1);
   }
 
   // 3. One-shot recheck preserves original report and locks out repeats on explicit safety block.
@@ -1124,4 +1135,81 @@ test("growth and context checks retain the three minute window before and after 
     assert.equal(check(186, 190, isGrowth)[key].seconds, 190);
     assert.throws(() => check(187, 191, isGrowth), e => e.reason === "context_distance");
   }
+});
+
+test("one-shot stays locked after a timeout and a permitted retry only verifies the saved video review", async t => {
+  const {s, waits, logs} = retryFixture(t, {user:env.PREACHFLOW_COACH_USER_ID, contextErrors:[unavailable(503,"120")]});
+  assert.equal((await call(cron,single)).data.result, "withheld");
+  const row = s.rows[0];
+  assert.equal(row.video_checkpoint.draft.strength.quote, report.strength.quote);
+  assert.doesNotMatch(JSON.stringify(row.video_checkpoint), /This last phrase|yt-secret|ABCDE_12345/);
+  const read = await call({"x-preachflow-auth":"session"});
+  assert.doesNotMatch(JSON.stringify(read.data), /video_checkpoint|resumeAt|captionRecheck/);
+  assert.equal((await call(cron,single)).data.result, "skipped");
+  delete row.report.captionRecheck; // Simulate a scoped operator reset.
+  const results = await Promise.all([call(cron,single), call(cron,single)]);
+  assert.deepEqual(results.map(r=>r.data.result).sort(), ["ready","skipped"]);
+  assert.deepEqual([s.analyses,s.checks], [1,2]);
+  assert.deepEqual(waits, [65000]);
+  assert.ok(logs.some(line => line.includes("video_reused")));
+  assert.equal(row.video_checkpoint,null);
+});
+
+for (const change of ["captions", "expired", "model"]) {
+  test("reject a stale checkpoint without buying another review: " + change, async t => {
+    let transcript = srt;
+    const {s} = retryFixture(t, {captions:()=>new Response(transcript),contextErrors:[unavailable(503,"120")]});
+    assert.equal((await call(cron,single)).data.result, "withheld");
+    delete s.rows[0].report.captionRecheck;
+    if (change === "captions") transcript = transcript.replace("Before", "After");
+    if (change === "expired") s.rows[0].video_checkpoint.expires_at = new Date(now - 1).toISOString();
+    const config = change === "model" ? {...single,SERMON_VIDEO_MODEL:"changed"} : single;
+    assert.equal((await call(cron,config)).data.result, "withheld");
+    assert.deepEqual([s.analyses,s.checks], [1,1]);
+    assert.equal(s.rows[0].video_checkpoint,null);
+  });
+}
+
+test("a slow video is checkpointed before waiting and the next worker only checks context", async t => {
+  let clock = now;
+  t.mock.method(Date, "now", () => clock);
+  const s = fixture(t, {mockTime:false,user:env.PREACHFLOW_COACH_USER_ID});
+  const base = globalThis.fetch;
+  t.mock.method(globalThis,"fetch",async (url,options)=>{
+    if (options.body?.includes?.("fileData")) clock += 110000;
+    return base(url,options);
+  });
+  assert.equal(await run(env, now),"waiting");
+  assert.deepEqual([s.analyses,s.checks],[1,0]);
+  assert.ok(s.rows[0].video_checkpoint.draft);
+  const read = await call({"x-preachflow-auth":"session"});
+  assert.doesNotMatch(JSON.stringify(read.data),/video_checkpoint|sun sets tonight/);
+  clock += 86400000;
+  assert.equal(await run(env, clock),"ready");
+  assert.deepEqual([s.analyses,s.checks],[1,1]);
+  assert.equal(s.rows[0].video_checkpoint,null);
+});
+
+test("long video uses half-rate visual sampling and compact captions retain the full sermon", async t => {
+  const entries = Array.from({length:1220},(_,i)=>[i*2.5,i*2.5+2.5,"spoken words number "+i]);
+  entries[8][2] = report.strength.quote;
+  entries[28][2] = report.growth.quote;
+  entries[48][2] = contextQuote;
+  entries[1219][2] = "This last phrase stays out of storage.";
+  const s = fixture(t,{captions:buildTimedSrt(entries), duration:"PT52M5S"});
+  const base = globalThis.fetch;
+  let media, lines;
+  t.mock.method(globalThis,"fetch",async (url,options)=>{
+    if (options.body?.includes?.("fileData")) {
+      const parts = JSON.parse(options.body).contents[0].parts;
+      media = parts[0];
+      lines = JSON.parse(parts[2].text).captions;
+    }
+    return base(url,options);
+  });
+  assert.equal(await run(env,now),"ready");
+  assert.equal(media.videoMetadata.fps,0.5);
+  assert.equal(lines.length,305);
+  assert.equal(lines.map(line=>line.replace(/^\[[^\]]+\] /,"")).join(" "), entries.map(e=>e[2]).join(" "));
+  assert.equal(s.rows[0].report.evidence.context.seconds,120);
 });
