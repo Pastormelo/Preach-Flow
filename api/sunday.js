@@ -40,7 +40,7 @@ function youtubeId(value) {
   } catch { /* No valid library recording yet. */ }
 }
 
-async function discover(env, now) {
+async function discover(env, now, target) {
   const headers = {
     Authorization: "Basic " + Buffer.from(env.PCO_APP_ID + ":" + env.PCO_SECRET).toString("base64"),
     "User-Agent": "Preach-Flow Sunday Coach",
@@ -51,7 +51,10 @@ async function discover(env, now) {
     "/episodes?filter=published_to_library&order=-published_to_library_at&per_page=10");
   const candidates = feed.data.filter(e => {
     const age = now - Date.parse(e.attributes.published_to_library_at);
-    return e.type === "Episode" && /^\d+$/.test(e.id) && age >= 0 && age < 7 * DAY && youtubeId(e.attributes.library_video_url);
+    if (e.type !== "Episode" || !/^\d+$/.test(e.id) || !(age >= 0)) return false;
+    const video = youtubeId(e.attributes.library_video_url);
+    if (target) return e.id === target.episode_id && video === target.video_id;
+    return age < 7 * DAY && video;
   });
   for (const ep of candidates.slice(0, 3)) {
     // Use the per-episode collection. Several included speakerships can belong to different episodes.
@@ -199,6 +202,51 @@ async function checkContext(env, draft, track, timeout) {
   return { ...report, evidence: { version: 1, kind: track.kind, context: matches.context } };
 }
 
+async function assessRecording(env, videoId, prior, deadline) {
+  let stage = "captions";
+  try {
+    const track = await loadCaptions(env, videoId, Math.min(deadline, Date.now() + 20000));
+    stage = "video";
+    const draft = await review(env, videoId, prior, Math.min(120000, deadline - Date.now() - 30000));
+    stage = "context";
+    return await checkContext(env, draft, track, Math.min(40000, deadline - Date.now()));
+  } catch {
+    console.error("[sunday]", stage, "review_unavailable");
+    return null;
+  }
+}
+
+// An operator can target one legacy report while weekly analysis stays off.
+// Keep the ready row readable, with its original feedback and retry count intact.
+async function recheck(env, target) {
+  const deadline = Date.now() + 165000;
+  const db = database(env);
+  const match = { episode_id: "eq." + target.episode_id, video_id: "eq." + target.video_id,
+    status: "eq.ready", "report->captionRecheck": "is.null", "report->evidence": "is.null" };
+  const [row] = await db({ ...match, select: "report" });
+  if (!row?.report) return "skipped";
+  if (!await discover(env, Date.now(), target)) return "no_match";
+
+  // Only the winner of this conditional write may spend provider quota. Even
+  // after a timeout, another cron tick cannot silently repeat a paid review.
+  const id = randomUUID();
+  const withCheck = data => ({ report: { ...row.report, captionRecheck: { id, ...data } } });
+  const [claimed] = await db(match, "PATCH", withCheck({ status: "processing" }));
+  if (!claimed) return "skipped";
+  const checked = await assessRecording(env, target.video_id, undefined, deadline);
+  const status = checked ? "ready" : "withheld";
+  const [saved] = await db({ ...match, "report->captionRecheck": "not.is.null",
+    "report->captionRecheck->>id": "eq." + id, "report->captionRecheck->>status": "eq.processing" },
+    "PATCH", withCheck({ status, checked }));
+  return saved ? status : "superseded";
+}
+
+function currentReport(report) {
+  const check = report?.captionRecheck;
+  return check?.status === "ready" && check.checked?.evidence?.version === 1
+    ? check.checked : report;
+}
+
 async function run(env, now) {
   // The 180s function budget also includes discovery, claim and the final write.
   const deadline = Date.now() + 165000;
@@ -210,15 +258,8 @@ async function run(env, now) {
   const job = await claim(db, env.PREACHFLOW_COACH_USER_ID, episode, now);
   if (!job) return "skipped";
   const guard = { episode_id: "eq." + episode.episode_id, lease_id: "eq." + job.lease_id, status: "eq.processing" };
-  let report, stage = "captions";
-  try {
-    const track = await loadCaptions(env, episode.video_id, Math.min(deadline, Date.now() + 20000));
-    stage = "video";
-    const draft = await review(env, episode.video_id, last?.report?.skill, Math.min(120000, deadline - Date.now() - 30000));
-    stage = "context";
-    report = await checkContext(env, draft, track, Math.min(40000, deadline - Date.now()));
-  } catch {
-    console.error("[sunday]", stage, "review_unavailable");
+  const report = await assessRecording(env, episode.video_id, currentReport(last?.report)?.skill, deadline);
+  if (!report) {
     await db(guard, "PATCH", { status: "waiting", lease_id: null, retry_at: new Date(now + 6 * 3600000).toISOString() });
     return "waiting";
   }
@@ -243,12 +284,21 @@ async function sunday(req, res, env = process.env) {
       if (!env.PCO_APP_ID || !env.PCO_SECRET || !/^\d+$/.test(env.PCO_CHANNEL_ID) ||
           !/^\d+$/.test(env.PCO_SPEAKER_ID) || !["Person", "Guest"].includes(env.PCO_SPEAKER_TYPE))
         return reply(503, { error: "Check Publishing configuration" });
-      if (env.SUNDAY_COACH_ANALYZE !== "true") {
+      const requested = env.SUNDAY_COACH_RECHECK;
+      const target = requested?.match(/^(\d{1,24}):([\w-]{11})$/);
+      if (requested && (!target || env.SUNDAY_COACH_ANALYZE === "true"))
+        return reply(503, { error: "Check single recording settings" });
+      if (!target && env.SUNDAY_COACH_ANALYZE !== "true") {
         return reply(200, { result: (await discover(env, Date.now())) ? "matched" : "no_match" });
       }
       if (!captionsConfigured(env)) return reply(503, { error: "Check caption settings" });
       if (!env.GEMINI_API_KEY || !/^[a-z0-9._-]+$/i.test(env.SERMON_VIDEO_MODEL || ""))
         return reply(503, { error: "Check video settings" });
+      if (target) {
+        const result = await recheck(env, { episode_id: target[1], video_id: target[2] });
+        console.info("[sunday] recheck", result);
+        return reply(200, { result });
+      }
       return reply(200, { result: await run(env, Date.now()) });
     }
 
@@ -265,7 +315,7 @@ async function sunday(req, res, env = process.env) {
     // Historical pilot rows may have internal review notes, including the rejected first draft.
     return reply(200, { reports: reports.map(row => {
       if (!row.report) return row;
-      const { strength, growth, skill, exercise, question, evidence } = row.report;
+      const { strength, growth, skill, exercise, question, evidence } = currentReport(row.report);
       return { ...row, report: { strength, growth, skill, exercise, question, evidence } };
     }) });
   } catch {
