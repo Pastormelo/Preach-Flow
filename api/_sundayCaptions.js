@@ -36,13 +36,14 @@ async function loadCaptions(env, videoId, deadline) {
   const duration = time && Number(time[1] || 0)*3600 + Number(time[2] || 0)*60 + Number(time[3] || 0);
   if (!duration || duration > MAX_SECONDS) throw Error("Unsupported duration");
   const tracks = await get("captions", { part: "snippet", videoId });
+  // YouTube also returns lowercase "asr" for public auto-generated tracks.
   const available = tracks.items.filter(({id, snippet: s}) => id && s?.videoId === videoId &&
     s.status === "serving" && s.isDraft === false && /^en(-|$)/i.test(s.language) &&
-    ["standard", "ASR"].includes(s.trackKind) && (!s.audioTrackType || s.audioTrackType === "primary" || s.audioTrackType === "unknown"));
+    ["standard", "ASR", "asr"].includes(s.trackKind) && (!s.audioTrackType || s.audioTrackType === "primary" || s.audioTrackType === "unknown"));
   const track = available.find(t => t.snippet.trackKind === "standard") || available[0];
   if (!track) throw Error("No English captions");
   const srt = await get("captions/" + encodeURIComponent(track.id), { tfmt: "srt" }, true);
-  return { kind: track.snippet.trackKind, cues: parseSrt(srt, duration) };
+  return { kind: track.snippet.trackKind === "asr" ? "ASR" : track.snippet.trackKind, cues: parseSrt(srt, duration) };
 }
 
 function parseSrt(srt, duration) {

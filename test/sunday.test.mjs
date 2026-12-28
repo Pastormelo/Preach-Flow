@@ -369,3 +369,21 @@ for (const [reason,options] of Object.entries({private:{privacy:"private"},missi
     assert.equal(s.rows[0].report.captionRecheck.checked,null);
   });
 }
+
+test("the recheck downloads a lowercase asr track and preserves the ASR evidence label", async t => {
+  const snippet = { ...track, trackKind: "asr", language: "en", audioTrackType: "unknown" };
+  const s = fixture(t, { episodes: [old], tracks: [{ id: "automatic", snippet }] });
+  s.rows.push(legacyRow());
+  assert.equal((await call(cron, single)).data.result, "ready");
+  assert.ok(s.calls.includes("/youtube/v3/captions/automatic"));
+  assert.equal(s.rows[0].report.captionRecheck.checked.evidence.kind, "ASR");
+  assert.equal(s.analyses, 1);
+  assert.equal(s.checks, 1);
+});
+
+test("an unsupported caption kind stays ineligible", async t => {
+  const s = fixture(t, { tracks: [{ id: "forced", snippet: { ...track, trackKind: "forced" } }] });
+  assert.equal(await run(env, now), "waiting");
+  assert.equal(s.analyses + s.checks, 0);
+  assert.ok(!s.calls.includes("/youtube/v3/captions/forced"));
+});
