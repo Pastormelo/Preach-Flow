@@ -179,7 +179,7 @@ function formatTimestamp(sec) {
   return h ? h + ":" + String(m).padStart(2, "0") + ":" + s : m + ":" + s;
 }
 
-function formatCaptionTrack(track) {
+function captionGroups(track) {
   const lines = [];
   // Pack adjacent speech into short timestamped groups for both prompts.
   // Verification still uses the unchanged, precise cue track.
@@ -193,11 +193,15 @@ function formatCaptionTrack(track) {
       return;
     }
     if (!c.boundary && c.start - groupStart < 10 && c.start - track.cues[i - 1].end <= 4) {
-      lines[lines.length - 1] += " " + c.text;
-      return;
+      const group = lines.at(-1);
+      const joined = group.text + " " + c.text;
+      if (joined.length <= 264 && words(joined).length <= 40) {
+        group.text = joined;
+        return;
+      }
     }
     groupStart = c.start;
-    lines.push("[" + i + "|" + formatTimestamp(c.start) + "] " + c.text);
+    lines.push({ i, text: c.text, time: formatTimestamp(c.start) });
   });
   return lines;
 }
@@ -218,6 +222,20 @@ function verifyMoments(track, draft, verdict) {
   if (!["supported", "revised"].includes(verdict.decision)) {
     throw new VerificationFailure("invalid_decision");
   }
+  const { locate, verifyPlacement, excerpt } = captionVerifier(track);
+  const strength = locate("strength", verdict.strength?.quote, draft.strength.quote);
+  const growth = locate("growth", verdict.growth?.quote, draft.growth.quote);
+  const context = locate("context", verdict.contextQuote);
+  // Validate the entire claim first. A shorter replay link must never conceal
+  // a fabricated tail, a speaker change, overlap or a distant context quote.
+  verifyPlacement(strength, growth, context);
+  const excerpts = [strength, growth, context].map(excerpt);
+  verifyPlacement(...excerpts);
+  const publicMoment = ({ seconds, quote }) => ({ seconds, quote });
+  return Object.fromEntries(excerpts.map(m => [m.slot, publicMoment(m)]));
+}
+
+function captionVerifier(track) {
   let turn = 0;
   let idx = 0;
   let nextSource = 0;
@@ -259,6 +277,11 @@ function verifyMoments(track, draft, verdict) {
     prevCue = c;
     prevCueTokens = currCueTokens;
   });
+  const positions = new Map();
+  for (const token of tokens) {
+    if (!positions.has(token.key)) positions.set(token.key, []);
+    positions.get(token.key).push(token.idx);
+  }
   function locate(slot, quote, original) {
     if (typeof quote !== "string" || !quote.trim()) {
       throw new VerificationFailure("missing_quote", "slot=" + slot);
@@ -280,7 +303,7 @@ function verifyMoments(track, draft, verdict) {
     }
     let rawHits = 0;
     const hits = [];
-    for (let i = 0; i <= tokens.length - keys.length; i++) {
+    for (const i of positions.get(keys[0]) || []) {
       if (!matches(tokens, i)) continue;
       rawHits++;
       const span = tokens.slice(i, i + keys.length);
@@ -322,9 +345,6 @@ function verifyMoments(track, draft, verdict) {
       quote: exact
     };
   }
-  const strength = locate("strength", verdict.strength?.quote, draft.strength.quote);
-  const growth = locate("growth", verdict.growth?.quote, draft.growth.quote);
-  const context = locate("context", verdict.contextQuote);
   function verifyPlacement(strength, growth, context) {
     const all = [strength, growth, context].sort((a, b) => a.startSource - b.startSource || a.startIdx - b.startIdx);
     for (let i = 1; i < all.length; i++) {
@@ -342,9 +362,6 @@ function verifyMoments(track, draft, verdict) {
     }
   }
 
-  // Validate the entire claim first. A shorter replay link must never conceal
-  // a fabricated tail, a speaker change, overlap or a distant context quote.
-  verifyPlacement(strength, growth, context);
   function excerpt(moment) {
     const span = tokens.slice(moment.startIdx, moment.endIdx + 1);
     if (span.length <= 20) return moment;
@@ -369,10 +386,55 @@ function verifyMoments(track, draft, verdict) {
     }
     throw new VerificationFailure("word_count", "slot=" + moment.slot + " words=" + span.length);
   }
-  const excerpts = [strength, growth, context].map(excerpt);
-  verifyPlacement(...excerpts);
-  const publicMoment = ({ seconds, quote }) => ({ seconds, quote });
-  return Object.fromEntries(excerpts.map(m => [m.slot, publicMoment(m)]));
+  return { locate, verifyPlacement, excerpt };
 }
 
-module.exports = { captionsConfigured, loadCaptions, parseSrt, formatCaptionTrack, verifyMoments, VerificationFailure };
+// Number only unambiguous passages that can also produce a safe replay excerpt.
+// Keep all other text visible for counterexamples. Never parse IDs out of speech.
+function passageIndex(track) {
+  const { locate, verifyPlacement, excerpt } = captionVerifier(track);
+  const offered = new Map();
+  const lines = captionGroups(track).map(group => {
+    if (typeof group === "string") return group;
+    const { i, text, time } = group;
+    let id = "-";
+    try {
+      const full = locate("passage", text);
+      if (full.firstCue === i) {
+        const short = excerpt(full);
+        id = "P" + i;
+        offered.set(id, { full, short });
+      }
+    } catch (error) {
+      if (!(error instanceof VerificationFailure)) throw error;
+    }
+    return "[" + id + "|" + time + "] " + text;
+  });
+  function resolve(id, slot) {
+    if (!offered.has(id)) throw new VerificationFailure("invalid_passage", "slot=" + slot);
+    const { quote, seconds } = offered.get(id).full;
+    return { quote, seconds };
+  }
+  function contextIds(strengthId, growthId) {
+    const a = offered.get(strengthId), b = offered.get(growthId);
+    const eligible = [];
+    for (const [id, c] of offered) {
+      if (id === strengthId || id === growthId || Math.abs(c.full.startTime - b.full.startTime) > 180) continue;
+      try {
+        verifyPlacement(a.full, b.full, c.full);
+        verifyPlacement(a.short, b.short, c.short);
+        eligible.push(id);
+      } catch (error) {
+        if (!(error instanceof VerificationFailure)) throw error;
+      }
+    }
+    return eligible;
+  }
+  return { lines, resolve, contextIds, size: offered.size };
+}
+
+function formatCaptionTrack(track) {
+  return passageIndex(track).lines;
+}
+
+module.exports = { captionsConfigured, loadCaptions, parseSrt, formatCaptionTrack, passageIndex, verifyMoments, VerificationFailure };

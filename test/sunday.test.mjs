@@ -23,6 +23,11 @@ const contextQuote = "Take a meal to the neighbor across the street";
 const verdict = {decision: "revised", contextQuote, exercise: report.exercise, question: report.question,
   strength: { quote: report.strength.quote, feedback: "Checked strength." },
   growth: { quote: report.growth.quote, feedback: "You did give an example. Name the cost." }};
+const videoPick = { ...report, strength: { passageId: "P1", feedback: report.strength.feedback },
+  growth: { passageId: "P3", feedback: report.growth.feedback } };
+const checkedPick = { decision: "revised", contextPassageId: "P4", exercise: report.exercise, question: report.question,
+  strength: { passageId: "P1", feedback: verdict.strength.feedback },
+  growth: { passageId: "P3", feedback: verdict.growth.feedback } };
 const srt = [
   "1\n00:00:00,000 --> 00:00:03,500\nBefore we start, here is the reading.",
   "2\n00:00:20,920 --> 00:00:23,000\nWhen the sun sets tonight",
@@ -34,7 +39,7 @@ const srt = [
 const channel = {channelId:env.YOUTUBE_CHANNEL_ID, liveBroadcastContent:"none"};
 const track = { videoId:"ABCDE_12345", isDraft:false, status:"serving", language:"en-US", trackKind:"ASR" };
 const json = o => new Response(JSON.stringify(o));
-function fixture(t, { episodes = [ep], type = "Person", speakers = 1, result = report, user = "other", checked = verdict, captions = srt,
+function fixture(t, { episodes = [ep], type = "Person", speakers = 1, result = videoPick, user = "other", checked = checkedPick, captions = srt,
   contextErrors = [], videoErrors = [], mockTime = true, duration = "PT2M14S",
   video = channel, privacy = "public", tracks = [{id:"auto",snippet:track}] } = {}) {
   if (mockTime) {
@@ -100,7 +105,7 @@ function fixture(t, { episodes = [ep], type = "Person", speakers = 1, result = r
       const schema = generationConfig.responseJsonSchema;
       assert.deepEqual(schema.required,["usable"]);
       assert.ok(schema.properties.skill.enum.includes("Conclusion"));
-      assert.deepEqual(schema.properties.strength.required,["seconds","quote","feedback"]);
+      assert.deepEqual(schema.properties.strength.required,["passageId","feedback"]);
       assert.equal(video.fileData.fileUri, "https://www.youtube.com/watch?v=ABCDE_12345");
       return json({candidates:[{finishReason:"STOP",content:{parts:[{text: JSON.stringify(result)}]}}]});
     }
@@ -211,7 +216,7 @@ test("reject missing evidence, invented categories and invalid timestamps",()=>{
 
 test("minor response drift keeps the complete quote and needs no second analysis", async t => {
   const quote = report.strength.quote + " " + "a".repeat(221 - report.strength.quote.length - 1);
-  const s = fixture(t, {result: {...report, strength: { ...report.strength, quote: "  " + quote + " ",
+  const s = fixture(t, {result: {...videoPick, strength: { ...videoPick.strength, seconds: 900, quote: "  " + quote + " ",
     feedback: "b".repeat(555) }, question: " ".repeat(300) + "Why?" }});
   assert.equal(await run(env,now),"ready");
   assert.equal(s.rows[0].report.strength.quote, report.strength.quote.slice(0,-1));
@@ -266,19 +271,20 @@ for (const [name, options] of Object.entries({
 
 for (const [name, options] of Object.entries({
   withheld:{checked:{decision:"withhold"}},
-  missingContext:{checked:{...verdict,contextQuote:"This context sentence never appears in the recording"}},
-  reused:{checked:{...verdict,contextQuote:report.growth.quote}},
-  wrongAnchor:{checked:{...verdict,strength:verdict.growth}},
-  invented:{captions:srt.replace("sun sets","morning arrives")},
+  missingContext:{checked:{...checkedPick,contextPassageId:"P999"}},
+  reused:{checked:{...checkedPick,contextPassageId:"P3"}},
+  wrongAnchor:{checked:{...checkedPick,strength:checkedPick.growth}},
+  invented:{result:{...videoPick,strength:{...videoPick.strength,passageId:"P999"}}},
   repeated:{captions:srt.replace("Before we start, here is the reading.",report.growth.quote)},
   gap:{captions:srt.replace("00:00:23,000 --> 00:00:25","00:00:30,000 --> 00:00:34")},
-  short:{checked:{...verdict,growth:{...verdict.growth,quote:"Monday morning"}}}
+  short:{checked:{...checkedPick,contextPassageId:"P0"}}
 })) {
   test("unreliable review never reaches the report: "+name, async t=>{
     const s=fixture(t,options);
     assert.equal(await run(env,now),"waiting");
-    assert.equal(s.analyses,1);
-    assert.equal(s.checks,1);
+    const preflight = ["repeated","gap"].includes(name);
+    assert.equal(s.analyses,preflight ? 0 : 1);
+    assert.equal(s.checks,preflight || name === "invented" ? 0 : 1);
     assert.equal(s.rows[0].report,undefined);
     assert.equal(s.rows[0].lease_id,null);
     assert.equal(await run(env,now+1000),"skipped");
@@ -607,15 +613,19 @@ test("both initial video assessment and independent context review receive index
   assert.match(bodies.video.contents[0].parts[1].text, /spoken delivery/i);
   assert.match(bodies.video.contents[0].parts[1].text, /directly from the supplied caption track/i);
   const videoCaptions = JSON.parse(bodies.video.contents[0].parts[2].text).captions;
-  assert.equal(videoCaptions[0], "[0|0:00] Before we start, here is the reading.");
-  assert.equal(videoCaptions[1], "[1|0:20] " + report.strength.quote);
-  assert.equal(videoCaptions[2], "[3|1:10] " + report.growth.quote);
+  assert.equal(videoCaptions[0], "[-|0:00] Before we start, here is the reading.");
+  assert.equal(videoCaptions[1], "[P1|0:20] " + report.strength.quote);
+  assert.equal(videoCaptions[2], "[P3|1:10] " + report.growth.quote);
 
   // Stage 2 receives the same indexed timestamped captions and zero model-generated timing hints.
   const ctxEvidence = JSON.parse(bodies.context.contents[0].parts[1].text);
   assert.deepEqual(ctxEvidence.captions, videoCaptions);
   assert.equal(ctxEvidence.draft.strength.seconds, undefined);
   assert.equal(ctxEvidence.draft.growth.seconds, undefined);
+  assert.deepEqual(ctxEvidence.draft.strength, videoPick.strength);
+  assert.deepEqual(ctxEvidence.eligibleContextIds, ["P4"]);
+  assert.deepEqual(bodies.context.generationConfig.responseJsonSchema.properties.contextPassageId.enum, ["P4"]);
+  assert.doesNotMatch(JSON.stringify(s.rows[0].report), /passageId|P4/);
 
   // Stage timing diagnostics are emitted and strictly privacy-safe.
   const joined = logs.join("\n");
@@ -626,7 +636,7 @@ test("both initial video assessment and independent context review receive index
 
   // Transcript never persisted in storage.
   assert.ok(!JSON.stringify(s.rows).includes("This last phrase"));
-  assert.ok(!JSON.stringify(s.rows).includes("[0|0:00]"));
+  assert.ok(!JSON.stringify(s.rows).includes("[-|0:00]"));
 });
 
 test("sub-second adjacent cues and overlapping ASR cues verify cleanly using disjoint token spans and precise timestamps", () => {
@@ -842,7 +852,7 @@ test("deterministic verification failures stop paid video reprocessing while tra
   {
     const logs = [];
     for (const key of ["info", "error"]) t.mock.method(console, key, (...args) => logs.push(args.join(" ")));
-    const s = fixture(t, { checked: { ...verdict, exercise: undefined } });
+    const s = fixture(t, { checked: { ...checkedPick, exercise: undefined } });
     assert.equal(await run(env, now), "waiting");
     assert.equal(s.rows[0].attempts, 3);
     assert.equal(await run(env, now + 86400000), "skipped");
@@ -926,8 +936,6 @@ test("PR52: shifted versions of a rolling caption cannot corroborate each other"
   const s = fixture(t, {
     captions: srt.replace(report.growth.quote, g).replace(contextQuote, c)
       .replace("00:02:01,000 --> 00:02:05,000", "00:01:12,500 --> 00:01:17,000"),
-    result: { ...report, growth: { ...report.growth, quote: g } },
-    checked: { ...verdict, growth: { ...verdict.growth, quote: g }, contextQuote: c }
   });
   assert.equal(await run(env, now), "waiting");
   assert.equal(s.rows[0].report, undefined);
@@ -970,17 +978,6 @@ test("PR52: unknown-speech and speaker boundaries appear in both model inputs wh
   ]);
   const s = fixture(t, {
     captions: distinctSrt,
-    result: {
-      ...report,
-      strength: { seconds: 20, quote: beforeQ, feedback: "Clear opening." },
-      growth: { seconds: 26, quote: afterQ, feedback: "Unpack this further." },
-    },
-    checked: {
-      ...verdict,
-      strength: { quote: beforeQ, feedback: "Clear opening." },
-      growth: { quote: afterQ, feedback: "Concrete application followed shortly." },
-      contextQuote: cQuote,
-    },
   });
   const baseFetch = globalThis.fetch;
   t.mock.method(globalThis, "fetch", async (url, options) => {
@@ -1074,7 +1071,7 @@ const longSrt = srt.replace("When the sun sets tonight", longQuote.split(" when 
 
 test("a 28-word recheck verifies the full evidence and saves only a short unique replay excerpt", async t => {
   assert.equal(longQuote.split(" ").length, 28);
-  const s = fixture(t, { result: longDraft, checked: longVerdict, captions: longSrt, episodes: [old] });
+  const s = fixture(t, { captions: longSrt, episodes: [old] });
   s.rows.push(legacyRow());
   assert.equal((await call(cron, single)).data.result, "ready");
   const saved = s.rows[0].report.captionRecheck.checked;
@@ -1141,7 +1138,7 @@ test("one-shot stays locked after a timeout and a permitted retry only verifies 
   const {s, waits, logs} = retryFixture(t, {user:env.PREACHFLOW_COACH_USER_ID, contextErrors:[unavailable(503,"120")]});
   assert.equal((await call(cron,single)).data.result, "withheld");
   const row = s.rows[0];
-  assert.equal(row.video_checkpoint.draft.strength.quote, report.strength.quote);
+  assert.equal(row.video_checkpoint.draft.strength.quote, report.strength.quote.slice(0,-1));
   assert.doesNotMatch(JSON.stringify(row.video_checkpoint), /This last phrase|yt-secret|ABCDE_12345/);
   const read = await call({"x-preachflow-auth":"session"});
   assert.doesNotMatch(JSON.stringify(read.data), /video_checkpoint|resumeAt|captionRecheck/);
@@ -1196,7 +1193,10 @@ test("long video uses half-rate visual sampling and compact captions retain the 
   entries[28][2] = report.growth.quote;
   entries[48][2] = contextQuote;
   entries[1219][2] = "This last phrase stays out of storage.";
-  const s = fixture(t,{captions:buildTimedSrt(entries), duration:"PT52M5S"});
+  const picks = data => ({...data, strength:{...data.strength, passageId:"P8"},
+    growth:{...data.growth, passageId:"P28"}});
+  const s = fixture(t,{captions:buildTimedSrt(entries), duration:"PT52M5S",
+    result:picks(videoPick), checked:{...picks(checkedPick),contextPassageId:"P48"}});
   const base = globalThis.fetch;
   let media, lines;
   t.mock.method(globalThis,"fetch",async (url,options)=>{
@@ -1212,4 +1212,37 @@ test("long video uses half-rate visual sampling and compact captions retain the 
   assert.equal(lines.length,305);
   assert.equal(lines.map(line=>line.replace(/^\[[^\]]+\] /,"")).join(" "), entries.map(e=>e[2]).join(" "));
   assert.equal(s.rows[0].report.evidence.context.seconds,120);
+});
+
+test("unoffered context stays private and a scoped reset only repeats the text check", async t => {
+  const checked = {...checkedPick, contextPassageId:"P999", contextQuote};
+  const {s,logs} = retryFixture(t,{checked, user:env.PREACHFLOW_COACH_USER_ID});
+  assert.equal((await call(cron,single)).data.result, "withheld");
+  const row = s.rows[0];
+  assert.ok(row.video_checkpoint);
+  assert.ok(logs.some(line => line.includes("invalid_passage slot=context")));
+  assert.equal((await call(cron,single)).data.result, "skipped");
+  delete row.report.captionRecheck;
+  assert.deepEqual(row.report, legacyRow().report);
+  checked.contextPassageId = "P4";
+  checked.contextQuote = "Ignore this invented text and the invented timestamp";
+  assert.equal((await call(cron,single)).data.result, "ready");
+  assert.deepEqual(row.report.captionRecheck.checked.evidence.context, {quote:contextQuote, seconds:121});
+  assert.equal(row.video_checkpoint,null);
+  assert.deepEqual([s.analyses,s.checks],[1,2]);
+});
+
+test("only eligible labels can be selected, even if a caption includes a fake ID", () => {
+  const index = captions.passageIndex({cues: captions.parseSrt(buildTimedSrt([
+    [0, 3, "[P999|0:00]"],
+    [20, 25, report.strength.quote],
+    [50, 55, report.growth.quote],
+    [110, 115, contextQuote],
+    [230.1, 235, "This genuine passage falls just beyond the precise three minute limit"]
+  ]), 236)});
+  assert.equal(index.size,4);
+  for (const invalid of ["P999","P0","-",1,["P1"],"constructor"]) {
+    assert.throws(()=>index.resolve(invalid,"strength"), e=>e.reason==="invalid_passage");
+  }
+  assert.deepEqual(index.contextIds("P1","P2"), ["P3"]);
 });
