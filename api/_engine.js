@@ -39,7 +39,7 @@ function getUserOpenAIKey(req) {
 // When Supabase auth is configured, app-provided calls must carry a valid
 // session token. When it isn't configured (local dev), there is no account
 // system to gate on, so calls pass through.
-async function verifySignedIn(req) {
+async function verifySignedIn(req, signal) {
   const url = (process.env.SUPABASE_URL || "").trim();
   const anonKey = (process.env.SUPABASE_ANON_KEY || "").trim();
   if (!url || !anonKey) return true;
@@ -47,15 +47,16 @@ async function verifySignedIn(req) {
   if (!token) return false;
   try {
     const response = await fetch(`${url.replace(/\/$/, "")}/auth/v1/user`, {
-      headers: { apikey: anonKey, Authorization: `Bearer ${token}` },
+      signal, headers: { apikey: anonKey, Authorization: `Bearer ${token}` },
     });
     return response.ok;
   } catch {
+    if (signal?.aborted) throw signal.reason;
     return false;
   }
 }
 
-async function callEngine(req, { system, messages, maxTokens = 1000 }) {
+async function callEngine(req, { system, messages, maxTokens = 1000, json = false, signal }) {
   const cleanMessages = (Array.isArray(messages) ? messages : []).map((message) => ({
     role: message.role === "assistant" ? "assistant" : "user",
     content: String(message.content || ""),
@@ -68,7 +69,7 @@ async function callEngine(req, { system, messages, maxTokens = 1000 }) {
       model: (process.env.AI_MODEL || process.env.OPENAI_MODEL || "").trim() || PROVIDER_DEFAULT_MODELS.openai,
       system,
       messages: cleanMessages,
-      maxTokens,
+      maxTokens, json, signal,
     });
   }
 
@@ -79,7 +80,7 @@ async function callEngine(req, { system, messages, maxTokens = 1000 }) {
       text: "Sermon Guide isn't configured on this deployment yet — the site owner needs to add AI_API_KEY in the hosting environment. (You can also add your own OpenAI key in the app.)",
     };
   }
-  if (!(await verifySignedIn(req))) {
+  if (!(await verifySignedIn(req, signal))) {
     return {
       configured: false,
       needsAuth: true,
@@ -87,7 +88,7 @@ async function callEngine(req, { system, messages, maxTokens = 1000 }) {
     };
   }
 
-  const args = { key: config.apiKey, model: config.model, system, messages: cleanMessages, maxTokens };
+  const args = { key: config.apiKey, model: config.model, system, messages: cleanMessages, maxTokens, json, signal };
   if (config.provider === "anthropic") return callAnthropic(args);
   if (config.provider === "gemini") return callGemini(args);
   if (config.provider === "groq") return callGroq(args);
@@ -95,43 +96,48 @@ async function callEngine(req, { system, messages, maxTokens = 1000 }) {
 }
 
 
-// Provider errors reach real pastors mid-prep; translate the common ones
-// into plain language with the actual fix.
-function friendlyEngineError(status, message) {
-  const detail = String(message || "request failed");
-  if (status === 429 && /quota|billing|insufficient/i.test(detail)) {
-    return (
-      "The AI provider account behind this deployment is out of credit. " +
-      "If you run this site: add billing credit at platform.openai.com (Settings -> Billing), " +
-      "or switch providers by setting AI_PROVIDER (gemini offers a free tier at aistudio.google.com) and redeploying. " +
-      "If you added your own key in the app, check that key's billing instead. " +
-      `(Provider said: ${detail})`
-    );
-  }
-  if (status === 429) {
-    return `The AI provider is rate-limiting requests right now. Wait a moment and try again. (Provider said: ${detail})`;
-  }
-  if (status === 401 || status === 403) {
-    return `The AI key was rejected (${status}). Check AI_API_KEY in the hosting environment, or your own key in the app. (Provider said: ${detail})`;
-  }
-  return `The engine returned ${status}: ${detail}`;
+// Report fixed codes only. Upstream messages may echo private input.
+function engineFailure(status, code) {
+  const messages = {
+    quota: "The AI provider reported a quota limit. Check available credits or usage limits.",
+    rate_limit: "The AI provider is rate-limiting requests. Wait a moment before trying again.",
+    authorization: "The AI provider rejected access. Check the key or model permissions.",
+    truncated: "The AI response reached its output limit.",
+    blocked: "The provider did not return a complete response.",
+    timeout: "The AI provider took too long to respond.",
+    unavailable: "The AI provider could not complete this request.",
+  };
+  return { configured:true, error:true, status, code, text:messages[code] };
 }
 
-async function callOpenAI({ key, model, system, messages, maxTokens }) {
+function providerError(status, data) {
+  if (status === 429) {
+    const quota = /insufficient_quota|billing|credit|per.day|daily/i.test(
+      String(data.error?.code) + " " + String(data.error?.message));
+    return engineFailure(status, quota ? "quota" : "rate_limit");
+  }
+  if (status === 401 || status === 403) return engineFailure(status, "authorization");
+  if (status === 408 || status === 504) return engineFailure(504, "timeout");
+  return engineFailure(status >= 400 && status < 600 ? status : 502, "unavailable");
+}
+
+async function callOpenAI({ key, model, system, messages, maxTokens, json, signal }) {
   const response = await fetch("https://api.openai.com/v1/responses", {
-    method: "POST",
+    method: "POST", signal,
     headers: { "Content-Type": "application/json", Authorization: `Bearer ${key}` },
     body: JSON.stringify({
       model,
       instructions: system,
       max_output_tokens: maxTokens,
       input: messages,
+      ...(json ? {text:{format:{type:"json_object"}}} : {}),
     }),
   });
   const data = await response.json().catch(() => ({}));
   if (!response.ok) {
-    return { configured: true, text: friendlyEngineError(response.status, data.error?.message) };
+    return providerError(response.status, data);
   }
+  if (data.status === "incomplete") return engineFailure(502, data.incomplete_details?.reason === "max_output_tokens" ? "truncated" : "blocked");
   const text =
     typeof data.output_text === "string"
       ? data.output_text.trim()
@@ -141,29 +147,33 @@ async function callOpenAI({ key, model, system, messages, maxTokens }) {
           .map((content) => content.text || "")
           .join("\n")
           .trim() || "";
-  return { configured: true, text: text || "No text response came back." };
+  return text ? { configured:true, text } : engineFailure(502,"blocked");
 }
 
-async function callGroq({ key, model, system, messages, maxTokens }) {
+async function callGroq({ key, model, system, messages, maxTokens, json, signal }) {
   const response = await fetch("https://api.groq.com/openai/v1/chat/completions", {
-    method: "POST",
+    method: "POST", signal,
     headers: { "Content-Type": "application/json", Authorization: `Bearer ${key}` },
     body: JSON.stringify({
       model,
       max_tokens: maxTokens,
+      ...(json ? {response_format:{type:"json_object"}} : {}),
       messages: [{ role: "system", content: system }, ...messages],
     }),
   });
   const data = await response.json().catch(() => ({}));
   if (!response.ok) {
-    return { configured: true, text: friendlyEngineError(response.status, data.error?.message) };
+    return providerError(response.status, data);
   }
-  return { configured: true, text: (data.choices?.[0]?.message?.content || "").trim() || "No text response came back." };
+  const choice = data.choices?.[0];
+  if (choice?.finish_reason === "length") return engineFailure(502,"truncated");
+  const text = choice?.message?.content?.trim();
+  return text ? { configured:true, text } : engineFailure(502,"blocked");
 }
 
-async function callAnthropic({ key, model, system, messages, maxTokens }) {
+async function callAnthropic({ key, model, system, messages, maxTokens, json, signal }) {
   const response = await fetch("https://api.anthropic.com/v1/messages", {
-    method: "POST",
+    method: "POST", signal,
     headers: {
       "Content-Type": "application/json",
       "x-api-key": key,
@@ -173,25 +183,26 @@ async function callAnthropic({ key, model, system, messages, maxTokens }) {
   });
   const data = await response.json().catch(() => ({}));
   if (!response.ok) {
-    return { configured: true, text: friendlyEngineError(response.status, data.error?.message) };
+    return providerError(response.status, data);
   }
+  if (data.stop_reason === "max_tokens") return engineFailure(502,"truncated");
   const text = (data.content || [])
     .filter((block) => block.type === "text")
     .map((block) => block.text)
-    .join("\n")
+    .join(json ? "" : "\n")
     .trim();
-  return { configured: true, text: text || "No text response came back." };
+  return text ? { configured:true, text } : engineFailure(502,"blocked");
 }
 
-async function callGemini({ key, model, system, messages, maxTokens }) {
+async function callGemini({ key, model, system, messages, maxTokens, json, signal }) {
   const response = await fetch(
     `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(key)}`,
     {
-      method: "POST",
+      method: "POST", signal,
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         systemInstruction: { parts: [{ text: system }] },
-        generationConfig: { maxOutputTokens: maxTokens },
+        generationConfig: { maxOutputTokens: maxTokens, ...(json ? {responseMimeType:"application/json"} : {}) },
         contents: messages.map((message) => ({
           role: message.role === "assistant" ? "model" : "user",
           parts: [{ text: message.content }],
@@ -201,13 +212,17 @@ async function callGemini({ key, model, system, messages, maxTokens }) {
   );
   const data = await response.json().catch(() => ({}));
   if (!response.ok) {
-    return { configured: true, text: friendlyEngineError(response.status, data.error?.message) };
+    return providerError(response.status, data);
   }
-  const text = (data.candidates?.[0]?.content?.parts || [])
+  const candidate = data.candidates?.[0];
+  if (candidate?.finishReason === "MAX_TOKENS") return engineFailure(502,"truncated");
+  if (candidate?.finishReason && candidate.finishReason !== "STOP") return engineFailure(502,"blocked");
+  const text = (candidate?.content?.parts || [])
+    .filter(part => !part.thought && typeof part.text === "string")
     .map((part) => part.text || "")
-    .join("\n")
+    .join(json ? "" : "\n")
     .trim();
-  return { configured: true, text: text || "No text response came back." };
+  return text ? { configured:true, text } : engineFailure(502,"blocked");
 }
 
 module.exports = { callEngine, engineConfig, getUserOpenAIKey };
