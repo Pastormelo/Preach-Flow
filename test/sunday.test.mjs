@@ -422,3 +422,43 @@ for (const [diagnostic, body] of [
     assert.equal((await call(cron, single)).data.result, "skipped");
   });
 }
+
+test("clip a short final overrun on a 52:05 replay without shifting any starts", () => {
+  const stamp = t => new Date(t * 1000).toISOString().slice(11, 23).replace(".", ",");
+  const blocks = Array.from({length:27}, (_, i) =>
+    [i+1, stamp(i*120)+" --> "+stamp(i*120+4), "Earlier sentence."].join("\n"));
+  const replay = end => [...blocks, "28\n00:52:04,120 --> " + end + "\nClosing words."].join("\r\n\r\n");
+  const baseline = captions.parseSrt(replay("00:52:05,000"), 3125);
+  for (const end of ["00:52:05,500", "00:52:07,000", "00:52:15,000"]) {
+    const cues = captions.parseSrt(replay(end), 3125);
+    assert.deepEqual(cues, baseline);
+    assert.deepEqual(cues.at(-1), {start:3124.12, end:3125, text:"Closing words."});
+  }
+  assert.throws(() => captions.parseSrt(replay("00:52:15,001"), 3125), /time_range/);
+});
+
+test("end tolerance never admits a cue starting outside the recording or an invalid original span", () => {
+  for (const timing of ["00:02:14,000 --> 00:02:15,000", "00:02:15,000 --> 00:02:17,000",
+    "00:02:12,000 --> 00:02:11,000", "00:02:11,000 --> 00:02:11,000"]) {
+    assert.throws(() => captions.parseSrt(srt.replace("00:02:10,000 --> 00:02:13,000", timing), 134),
+      /start_outside|nonpositive_duration/);
+  }
+  assert.throws(() => captions.parseSrt(srt.replace("00:02:05,000", "00:02:16,000"), 134), /time_range/);
+  const long = srt.replace("00:02:01,000 --> 00:02:05,000", "00:01:30,000 --> 00:01:33,000")
+    .replace("00:02:10,000 --> 00:02:13,000", "00:01:45,000 --> 00:02:16,000");
+  assert.throws(() => captions.parseSrt(long, 134), /long_cue/);
+});
+
+test("a final ASR overrun still requires both reviews and preserves the one-shot lock", async t => {
+  const s = fixture(t, { episodes:[old], captions:srt.replace("00:02:13,000", "00:02:18,000"),
+    tracks:[{id:"automatic", snippet:{...track,trackKind:"asr"}}] });
+  s.rows.push(legacyRow());
+  assert.equal((await call(cron, single)).data.result, "ready");
+  assert.equal((await call(cron, single)).data.result, "skipped");
+  assert.equal(s.analyses, 1);
+  assert.equal(s.checks, 1);
+  const {captionRecheck, ...original} = s.rows[0].report;
+  assert.deepEqual(original, legacyRow().report);
+  assert.equal(captionRecheck.checked.evidence.kind, "ASR");
+  assert.equal(captionRecheck.checked.growth.seconds, 70);
+});
