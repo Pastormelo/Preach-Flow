@@ -299,6 +299,10 @@ try {
       quote:id==="gospel"?"This quotation is invented.":"The opening of the manuscript.",
       verse:id==="faithful"?(reply==="badverse"?"Invented Scripture":"sample Scripture wording"):"",
       second:"",reason:"A <b>specific</b> test observation.",drill:"Trace the argument aloud.",test:"Can you repeat this unaided?"}));
+    if (input.mode==="preaching-dna-1") for (const r of ratings) {
+      if (["A1","A2","A3","B2","C1"].includes(r.id) && input.passageText) r.verse="sample Scripture wording";
+      if (reply==="concern" && r.id==="B3") r.level=2;
+    }
     if (reply==="slow") await new Promise(r=>{unblock=r;received();});
     return route.fulfill({json:{text:JSON.stringify({ratings:reply==="partial"?ratings.slice(1):ratings})}});
   });
@@ -406,6 +410,73 @@ try {
   assert.doesNotMatch(samples,/Acts 10/);
   assert.match(samples,/Mark 1/);
   console.log("PASS versioned assessments, quote and map checks, stale requests, private follow-up, independent comparison");
+  // DNA is opt-in. Neither the preset nor a review can silently change a legacy rating.
+  await guide();
+  await p.locator("[data-preset] summary").click();
+  await preset({dnaRubric:true,preserve:"PRIVATE warmth",watchFor:"PRIVATE repetition"});
+  await act("guide-apply").click();
+  assert.equal(await p.locator(".dna-standards > details").count(),5);
+  assert.equal(await p.locator(".dna-standards details details").count(),34);
+  await field("influences").fill("Example preacher | Open with tension\nSecond mentor | Clarity");
+  await p.reload();
+  assert.equal((await getProfile()).dnaRubric,true);
+  assert.match((await getProfile()).influences,/Second mentor/);
+  await go("home");
+  await create("John 3:16-18");
+  await setWork();
+  await p.evaluate(()=>{const {state,render}=window.__pf;
+    state.sermons.find(x=>x.id===state.activeId).title="The gift"; render();});
+  await openReport();
+  const dnaSubmit=async (map=true)=>{
+    await form.locator("[data-report-attempt]").selectOption("first");
+    await act("report-focus").selectOption("D8");
+    await form.locator("[data-report-self]").selectOption("3");
+    if (map) await form.locator("[data-report-map]").check();
+    await form.locator("[data-report-complete]").check();
+    await submit(); await saved();
+  };
+  reply="dna";
+  await dnaSubmit();
+  const request=assessments.at(-1);
+  assert.equal(request.mode,"preaching-dna-1");
+  assert.equal(request.complete,true);
+  assert.equal(request.criteria.length,26);
+  assert.equal(request.title,"The gift");
+  assert.doesNotMatch(JSON.stringify(request),/PRIVATE|Second mentor|Example preacher|A custom standard|Physical presence/);
+  const {reviewOptions}=await import("../api/review.js");
+  const options=reviewOptions({...request,watchFor:"PRIVATE"});
+  assert.doesNotMatch(JSON.stringify(options),/PRIVATE|application under each point/);
+  assert.throws(()=>reviewOptions({...request,criteria:request.criteria.concat(request.criteria[0])}));
+  assert.throws(()=>reviewOptions({...request,criteria:request.criteria.map(c=>({...c,id:"E1"}))}));
+  const totals=card.locator(".dna-score");
+  assert.match(await totals.innerText(),/63.8 \/ 85 points observed/);
+  assert.match(await totals.innerText(),/Recording only/);
+  assert.match(await card.locator(".dna-strength").innerText(),/Strength to preserve/);
+  assert.match(await card.innerText(),/The gift · Confirmed complete/);
+  assert.match(await card.locator(".report-focus").innerText(),/Conclusion and resolution/);
+  await row("B3").locator("summary").click();
+  await row("B3").locator("[data-action=report-dispute]").click();
+  assert.match(await totals.innerText(),/60.8 \/ 81 points observed/);
+  assert.match(await totals.innerText(),/Foundational review incomplete/);
+  await p.reload();await go("editor");await report.locator(":scope > summary").click();
+  assert.match(await totals.innerText(),/60.8 \/ 81 points observed/);
+  await create("John 4:1-10"); await setWork(); await openReport();
+  reply="concern";
+  await dnaSubmit(false);
+  assert.match(await totals.innerText(),/Review first.*Gospel clarity/);
+  assert.match(await totals.innerText(),/Foundational review incomplete/);
+  assert.match(await row("A1").innerText(),/Unassessed/);
+  assert.match(await card.locator(".report-focus").innerText(),/Gospel clarity/);
+  for (const width of [320,390,768,1280]) {
+    await p.setViewportSize({width,height:844});
+    assert.ok(await p.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1),"DNA overflow "+width);
+  }
+  await guide(); await p.locator('[data-key="useProfile"]').uncheck();
+  await go("editor"); await report.locator(":scope > summary").click();
+  assert.match(await totals.innerText(),/Review first/);
+  assert.equal(await form.locator("[data-report-complete]").count(),0);
+  console.log("PASS Preaching DNA, opt-in, weights, evidence, foundation checks, disputes, reload and privacy");
+
   assert.deepEqual(errors,[]);
   console.log("PASS search focus, responsive layout, self-rating, exact quotes, history, privacy and manuscript integrity");
 } finally { await browser.close(); }
