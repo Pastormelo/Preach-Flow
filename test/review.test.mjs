@@ -38,7 +38,15 @@ async function simulate(t, handler, input, provider, status, response) {
 
 test("Review isolates provider thoughts and requests JSON within the review budget",async t=>{
   const config=JSON.parse(readFileSync(new URL("../vercel.json",import.meta.url)));
-  assert.equal(config.functions["api/review.js"].maxDuration,120);
+  const limit=config.functions["api/review.js"].maxDuration;
+  assert.equal(limit,300);
+  const app=readFileSync(new URL("../src/app.js",import.meta.url),"utf8");
+  assert.match(app,/fetch\("\.\/api\/review"[\s\S]{0,250}AbortSignal\.timeout\(315000\)/);
+  const timeout=AbortSignal.timeout.bind(AbortSignal);
+  const timer=t.mock.method(AbortSignal,"timeout",ms=>timeout(ms));
+  await simulate(t,review,body,"openai",200,{output_text:"{}"});
+  assert.equal(timer.mock.calls[0].arguments[0],(limit-30)*1000);
+  timer.mock.restore();
   assert.equal(config.functions["api/sunday.js"].maxDuration,180);
   const {data,request,status}=await simulate(t,review,body,"gemini",200,{candidates:[
     {finishReason:"STOP",content:{parts:[{thought:true,text:"PRIVATE"},{text:'{"rat'},{text:'ings":[]}'}]}}
