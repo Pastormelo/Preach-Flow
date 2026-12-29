@@ -898,13 +898,26 @@ function reviewRequest(s, includeMap, complete) {
     passageText:includeMap && criteria.some(c=>c.id==="faithful" || c.id==="structure" || c.id==="christ") ? mappedText(s) : ""};
 }
 
-function distinctExamples(source,quote,second) {
+function titleWording(value) {
+  return typeof value==="string" ? value.trim().replace(/\s+/g," ")
+    .replace(/[‘’]/g,"'").replace(/[“”]/g,'"') : "";
+}
+
+function distinctExamples(source,quote,second,positions) {
   if (typeof second!=="string" || second.trim().length<10 || second.length>700) return false;
   // Compare wording independently of layout. Keep source offsets in the original text.
   const wording = text=>text.trim().replace(/\s+/g," ");
   const a = wording(quote), b = wording(second);
   if (a.includes(b) || b.includes(a)) return false;
-  const first=source.indexOf(quote), other=source.indexOf(second);
+  // Validate the cited occurrence against the pending draft. A literal without
+  // a position cannot establish separation if it occurs more than once.
+  function locate(value,offset) {
+    if (offset !== undefined) return Number.isSafeInteger(offset) && offset>=0 &&
+      source.slice(offset,offset+value.length)===value ? offset : -1;
+    const pos=source.indexOf(value);
+    return pos===source.lastIndexOf(value) ? pos : -1;
+  }
+  const first=locate(quote,positions?.quoteStart), other=locate(second,positions?.secondStart);
   if (first<0 || other<0) return false;
   const start = first<other ? first+quote.length : other+second.length;
   const end = Math.max(first,other);
@@ -949,20 +962,20 @@ function parseAssessment(text, input, focus, self, attempt) {
       row.reason="Confirm the passage wording in your map to compare the manuscript with the text.";
       return row;
     }
-    if (level===null && !item.quote && !item.verse && !item.second && field(reason)) return {...row,reason};
+    if (level===null && field(reason)) return {...row,reason};
     if (!Number.isInteger(level) || level<1 || level>4 || !field(reason) || !field(drill) || !field(test))
       return {...row,reason:"The rating or coaching details were incomplete."};
     const verse = assessmentExcerpt(item.verse,input.passageText,5,700);
     if ((needsVerse || item.verse) && !verse)
       return {...row,reason:"Missing or unverifiable Scripture citation from the mapped passage."};
     const title = dna && c.id==="D1";
-    const excerpt = value=>assessmentExcerpt(value,input.sermon,10,dna?140:700);
-    const quote = title ? (item.quote===input.title ? input.title : "") : excerpt(item.quote);
+    const excerpt = value=>assessmentExcerpt(value,input.sermon,10,dna?200:700);
+    const quote = title ? (titleWording(item.quote)===titleWording(input.title) ? input.title : "") : excerpt(item.quote);
     if (!quote) return {...row,reason:title ? "The cited title did not match." : "Could not verify a continuous manuscript excerpt."};
     const second = title || level===4 ? excerpt(item.second) : "";
-    if (title && (!second || second.trim()===quote.trim()))
+    if (title && (!second || titleWording(second)===titleWording(quote)))
       return {...row,reason:"The title needs a separate verified excerpt from the sermon body."};
-    if (!title && level===4 && (!second || !distinctExamples(input.sermon,quote,second)))
+    if (!title && level===4 && (!second || !distinctExamples(input.sermon,quote,second,dna?item:undefined)))
       return {...row,reason:"A 4 requires two verified excerpts from separate parts of the sermon."};
     return {...row,level,quote,reason,verse,second,drill,test};
   });
