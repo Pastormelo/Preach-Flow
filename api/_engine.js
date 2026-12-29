@@ -56,7 +56,7 @@ async function verifySignedIn(req, signal) {
   }
 }
 
-async function callEngine(req, { system, messages, maxTokens = 1000, json = false, signal }) {
+async function callEngine(req, { system, messages, maxTokens = 1000, json = false, schema, signal }) {
   const cleanMessages = (Array.isArray(messages) ? messages : []).map((message) => ({
     role: message.role === "assistant" ? "assistant" : "user",
     content: String(message.content || ""),
@@ -69,7 +69,7 @@ async function callEngine(req, { system, messages, maxTokens = 1000, json = fals
       model: (process.env.AI_MODEL || process.env.OPENAI_MODEL || "").trim() || PROVIDER_DEFAULT_MODELS.openai,
       system,
       messages: cleanMessages,
-      maxTokens, json, signal,
+      maxTokens, json, schema, signal,
     });
   }
 
@@ -88,7 +88,7 @@ async function callEngine(req, { system, messages, maxTokens = 1000, json = fals
     };
   }
 
-  const args = { key: config.apiKey, model: config.model, system, messages: cleanMessages, maxTokens, json, signal };
+  const args = { key: config.apiKey, model: config.model, system, messages: cleanMessages, maxTokens, json, schema, signal };
   if (config.provider === "anthropic") return callAnthropic(args);
   if (config.provider === "gemini") return callGemini(args);
   if (config.provider === "groq") return callGroq(args);
@@ -121,7 +121,7 @@ function providerError(status, data) {
   return engineFailure(status >= 400 && status < 600 ? status : 502, "unavailable");
 }
 
-async function callOpenAI({ key, model, system, messages, maxTokens, json, signal }) {
+async function callOpenAI({ key, model, system, messages, maxTokens, json, schema, signal }) {
   const response = await fetch("https://api.openai.com/v1/responses", {
     method: "POST", signal,
     headers: { "Content-Type": "application/json", Authorization: `Bearer ${key}` },
@@ -134,7 +134,7 @@ async function callOpenAI({ key, model, system, messages, maxTokens, json, signa
       input: json
         ? [{ role: "developer", content: "Return only a valid JSON object." }, ...messages]
         : messages,
-      ...(json ? {text:{format:{type:"json_object"}}} : {}),
+      ...(json ? {text:{format:schema ? {type:"json_schema",name:"preaching_dna",strict:true,schema} : {type:"json_object"}}} : {}),
     }),
   });
   const data = await response.json().catch(() => ({}));
