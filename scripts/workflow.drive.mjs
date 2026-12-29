@@ -46,6 +46,40 @@ try {
     const rows = ids.map(id=>({id,level:3,quote:"The first movement.",second:"",
       verse:["A1","A2","A3","A5","B2","C1"].includes(id)?source.passageText:"",
       drill:"Rehearse it.",test:"What changes?",reason:"Supported."}));
+    // Replay the 20/26 failure through the actual API and report parser.
+    const originalFetch=globalThis.fetch, originalEnv=process.env;
+    try {
+      process.env={AI_PROVIDER:"openai",AI_API_KEY:"fixture"};
+      for (const mapped of [false,true]) {
+        let calls=0, response;
+        globalThis.fetch=async (_,init)=>{
+          calls++;
+          const request=JSON.parse(init.body);
+          assert.equal(request.text.format.type,"json_schema");
+          const payload=JSON.parse(request.input.at(-1).content);
+          assert.equal(payload.passageText.V1,source.passageText);
+          const ratings=payload.criteria.map(({id,requiresVerse},index)=>({
+            ...rows[index],quote:id==="D1"?source.title:"S1",second:id==="D1"?"S2":"",
+            verse:requiresVerse && mapped?"V1":""
+          }));
+          return {ok:true,status:200,json:async()=>({output_text:JSON.stringify({ratings})})};
+        };
+        await reviewHandler({method:"POST",headers:{},body:source},{
+          status(code){assert.equal(code,200);return this;},json(data){response=data;}
+        });
+        assert.equal(calls,1);
+        const replay=qa.parseAssessment(response.text,source,"C4",3,"revised");
+        assert.equal(replay.rows.filter(r=>r.level).length,mapped?26:20);
+        for (const r of replay.rows.filter(r=>["A1","A2","A3","A5","B2","C1"].includes(r.id))) {
+          assert.equal(r.verse,mapped?source.passageText:"");
+          if (!mapped) assert.match(r.reason,/No mapped Scripture/);
+        }
+      }
+    } finally {
+      globalThis.fetch=originalFetch;
+      process.env=originalEnv;
+    }
+    console.log("PASS mocked handler to report, 20/26 without citations and 26/26 with verified mapped IDs");
     const set=(id,changes)=>Object.assign(rows.find(r=>r.id===id),changes);
     set("D1",{quote:source.title,second:"The first movement."});
     for (const id of ["A2","A3"]) set(id,{verse:""});
