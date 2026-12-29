@@ -903,6 +903,33 @@ function titleWording(value) {
     .replace(/[‘’]/g,"'").replace(/[“”]/g,'"') : "";
 }
 
+// A list is one example even when long items span multiple citation IDs.
+// Compare the original lines, including the lead-in and indented continuations.
+const listMarker = /^\s*(?:[-*•–—▪◦+]|\d+[.)]|\(\d+\))\s+/;
+function sameEvidenceList(source, earlierEnd, laterStart) {
+  while (earlierEnd>0 && /\s/.test(source[earlierEnd-1])) earlierEnd--;
+  while (laterStart<source.length && /\s/.test(source[laterStart])) laterStart++;
+  const start = source.lastIndexOf("\n",earlierEnd-1)+1;
+  const stop = source.indexOf("\n",laterStart);
+  const lines = source.slice(start,stop<0 ? source.length : stop).split("\n");
+  // Walk back from a wrapped continuation to its parent item.
+  let first = lines[0], cursor = start;
+  while (cursor && /^[ \t]+\S/.test(first) && !listMarker.test(first)) {
+    const prev = source.lastIndexOf("\n",cursor-2)+1;
+    first = source.slice(prev,cursor-1);
+    cursor = prev;
+  }
+  const item = listMarker.test(first);
+  if (!item && !/:\s*$/.test(first)) return false;
+  let seen = item;
+  for (const line of lines.slice(1)) {
+    if (!line.trim()) continue;
+    if (listMarker.test(line)) seen = true;
+    else if (!seen || !/^[ \t]/.test(line)) return false;
+  }
+  return seen;
+}
+
 function distinctExamples(source,quote,second,positions) {
   if (typeof second!=="string" || second.trim().length<10 || second.length>700) return false;
   // Compare wording independently of layout. Keep source offsets in the original text.
@@ -921,7 +948,7 @@ function distinctExamples(source,quote,second,positions) {
   if (first<0 || other<0) return false;
   const start = first<other ? first+quote.length : other+second.length;
   const end = Math.max(first,other);
-  return end>=start && (end-start>=150 || source.slice(start,end).includes("\n"));
+  return end>=start && !sameEvidenceList(source,start,end) && (end-start>=150 || source.slice(start,end).includes("\n"));
 }
 
 // A model may flatten paragraph breaks. Recover only the original continuous
@@ -939,15 +966,34 @@ function assessmentExcerpt(value, source, min, max) {
   return match.test(source) ? "" : first[0];
 }
 
+class AssessmentCoverageError extends Error {}
+
 function parseAssessment(text, input, focus, self, attempt) {
   const result = JSON.parse(text.trim().replace(/^\x60{3}(?:json)?\s*/i,"").replace(/\x60{3}$/,""));
   const list = result?.ratings;
-  if (!Array.isArray(list) || list.length!==input.criteria.length) throw Error("Incomplete review");
+  if (!Array.isArray(list)) throw Error("Incomplete review");
+  const expected = input.criteria.map(c=>c.id);
+  const byId = new Map(), duplicates = new Set();
+  let unknown = false;
+  for (const row of list) {
+    if (!expected.includes(row?.id)) { unknown = true; continue; }
+    if (byId.has(row.id)) duplicates.add(row.id);
+    byId.set(row.id,row);
+  }
+  const missing = expected.filter(key=>!byId.has(key));
+  if (missing.length || duplicates.size || unknown) {
+    if (input.mode!==DNA_VERSION) throw Error("Incomplete review");
+    // Only display known rubric IDs, never arbitrary provider output.
+    const details = [];
+    if (missing.length) details.push("Missing standards: " + missing.join(", ") + ".");
+    if (duplicates.size) details.push("Repeated standards: " + [...duplicates].join(", ") + ".");
+    if (unknown) details.push("The reply included an unknown standard.");
+    throw new AssessmentCoverageError(details.join(" "));
+  }
   const id = genId(), when = Date.now(), revision = revisionOf(input.sermon);
   const field = v=>typeof v==="string" && v.trim().length && v.length<=700;
   const rows = input.criteria.map(c=>{
-    const item = list.find(x=>x?.id===c.id);
-    if (!item) throw Error("Missing criterion");
+    const item = byId.get(c.id);
     const {level,reason,drill,test}=item;
     const row={id:c.id,label:c.label,skill:reviewSkill(c.id,input.mode),report:id,when,
       revision,version:input.mode,attempt,passage:input.passage,self:focus===c.id?self:null,disputed:false,
@@ -4048,8 +4094,10 @@ async function assessManuscript(panel,s) {
       return fail("The draft or review settings changed. No assessment was saved.");
     let report;
     try { report=parseAssessment(text,input,focus,self,attempt); }
-    catch {
-      return fail("No assessment saved. The reply was incomplete or lacked verifiable evidence. Earlier reviews are unchanged.");
+    catch (error) {
+      const detail = error instanceof AssessmentCoverageError ? error.message :
+        "The reply was incomplete or lacked verifiable evidence.";
+      return fail("No assessment saved. " + detail + " Earlier reviews are unchanged.");
     }
     const prior=current.assessments || [];
     current.assessments=[report,...prior];

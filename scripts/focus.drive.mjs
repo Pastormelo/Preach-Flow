@@ -305,6 +305,8 @@ try {
       if (reply==="split" && r.id==="B3") Object.assign(r,{level:4,quote:"The opening",second:"of the manuscript."});
       if (reply==="serious" && ["A2","A3","B4"].includes(r.id)) r.level=1;
       if (["A1","A2","A3","A5","B2","C1"].includes(r.id) && input.passageText) r.verse="sample Scripture wording";
+      if (reply==="list" && r.id==="C1") Object.assign(r,{level:4,quote:"Love your enemies.",second:"Pray for persecutors."});
+      if (reply==="list" && r.id==="C5") r.quote=input.sermon;
       if (reply==="citations") {
         if (r.id==="A2") r.verse="";
         if (r.id==="A3") r.verse="This is invented.";
@@ -314,6 +316,10 @@ try {
         if (r.id==="D8") Object.assign(r,{level:null,quote:"",reason:"Not enough evidence."});
       }
       if (reply==="concern" && r.id==="B3") r.level=2;
+    }
+    if (reply==="repeated") {
+      const six=ratings.filter(r=>["A1","A2","A3","A5","B2","C1"].includes(r.id));
+      return route.fulfill({json:{text:JSON.stringify({ratings:Array.from({length:26},(_,i)=>six[i%6])})}});
     }
     if (reply==="error") return route.fulfill({status:429,json:{error:true,code:"rate_limit",text:"PRIVATE upstream"}});
     if (reply==="slow") await new Promise(r=>{unblock=r;received();});
@@ -535,6 +541,20 @@ try {
   assert.match(await row("D8").textContent(),/Not enough evidence/);
   assert.match(await row("C5").textContent(),/3\/4/);
   assert.equal(await row("C5").locator("blockquote").first().textContent(),assessments.at(-1).sermon);
+  await create("John 11:1-10"); await setWork();
+  await p.evaluate(()=>{
+    const {state,render}=window.__pf;
+    const s=state.sermons.find(x=>x.id===state.activeId);
+    s.notes.manuscript="<p>The opening of the manuscript.</p><p>Obedience looks like:</p><p>1. Love your enemies.</p><p>2. Pray for persecutors.</p><p>3. Forgive.</p>";
+    render();
+  });
+  await openReport();
+  reply="list";await dnaSubmit();
+  assert.match(await row("C1").textContent(),/two verified excerpts/);
+  assert.match(await row("C5").textContent(),/3\/4/);
+  const examples=row("C5").locator("blockquote").first();
+  assert.match(await examples.textContent(),/enemies\.\s*\n2\./);
+  assert.equal(await examples.evaluate(el=>getComputedStyle(el).whiteSpace),"pre-line");
   await newDraft(4);
   reply="error";
   await form.locator("[data-report-attempt]").selectOption("first");
@@ -544,6 +564,12 @@ try {
   assert.doesNotMatch(await status.innerText(),/PRIVATE/);
   assert.equal(assessments.length,before+1);
   assert.equal(await card.count(),0);
+  reply="repeated";
+  await submit();
+  await status.getByText(/Repeated standards: A1, A2, A3, A5, B2, C1/).waitFor();
+  assert.match(await status.innerText(),/Missing standards: A4, A6, B1, B3.*D8\./);
+  assert.equal(await card.count(),0);
+  assert.equal(assessments.length,before+2);
   reply="concern";
   await dnaSubmit(false);
   assert.match(await overview.innerText(),/Review first.*Gospel clarity/);
