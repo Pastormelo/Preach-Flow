@@ -43,7 +43,7 @@ module.exports = async function handler(req, res) {
     return res.status(400).json({error:true,code:"invalid_request"});
   }
   // One request per action. Leave time for the function to send a safe error.
-  const signal = AbortSignal.timeout(110000);
+  const signal = AbortSignal.timeout(270000);
   try {
     const result = await callEngine(req, {...options,signal});
     if (!result.configured) return res.status(result.needsAuth ? 401 : 503)
