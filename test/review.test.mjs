@@ -95,11 +95,32 @@ test("Coach and resource drafting isolate imported preferences from system instr
 });
 
 test("Structured coaching requests JSON and propagates engine failures without changing chat",async t=>{
-  const input={messages:[{role:"user",content:"Return JSON"}]};
+  const input={messages:[{role:"user",content:"Review this line"}]};
   for (const coachingTask of [true,false]) {
     const r=await simulate(t,coach,{...input,coachingTask},"openai",429,{error:{code:"insufficient_quota"}});
     assert.equal(r.request.text?.format?.type,coachingTask?"json_object":undefined);
+    if (coachingTask) assert.match(r.request.input[0].content, /\bJSON\b/);
+    else assert.deepEqual(r.request.input, input.messages);
     assert.equal(r.status,coachingTask?429:200);
     assert.equal(r.data.error,true);
+  }
+});
+
+test("GPT-5.2 JSON mode explicitly requests JSON in input, separate from manuscript data", async t => {
+  for (const mode of ["preaching-dna-1", "manuscript-1"]) {
+    const criteria = mode === "preaching-dna-1" ? body.criteria : body.criteria.slice(0, 2);
+    const input = {...body, mode, criteria, complete:true, passage:"Matthew 7:13-29", passageText:"Sample passage."};
+    const {request, status} = await simulate(t, review, input, "openai", 200, {output_text:'{"ratings":[]}'});
+    assert.equal(status, 200);
+    assert.equal(request.model, "gpt-5.2");
+    assert.equal(request.text.format.type, "json_object");
+    const [instruction, evidence] = request.input;
+    assert.match(instruction.content, /\bJSON\b/i);
+    assert.equal(instruction.role, "developer");
+    assert.equal(evidence.role, "user");
+    const payload = JSON.parse(evidence.content);
+    assert.equal(payload.sermon, input.sermon);
+    assert.equal(payload.passageText, input.passageText);
+    assert.deepEqual(payload.criteria, criteria);
   }
 });
