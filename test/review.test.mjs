@@ -224,10 +224,10 @@ test("DNA constrains the six Scripture ratings to current mapped IDs or an expli
     const {strict,schema}=request.text.format;
     assert.equal(strict,true);
     const {ratings}=schema.properties;
-    assert.equal(ratings.minItems,26);
-    assert.equal(ratings.maxItems,26);
-    const shapes=ratings.items.anyOf;
-    for (const shape of [schema,...shapes]) {
+    assert.equal(ratings.type,"object");
+    assert.deepEqual(ratings.required,body.criteria.map(c=>c.id));
+    const shapes=Object.values(schema.$defs).flatMap(def=>def.anyOf || [def]);
+    for (const shape of [schema,ratings,...shapes]) {
       assert.equal(shape.additionalProperties,false);
       assert.deepEqual(shape.required,Object.keys(shape.properties));
     }
@@ -237,7 +237,12 @@ test("DNA constrains the six Scripture ratings to current mapped IDs or an expli
     assert.match(request.instructions,/actual concrete action/);
     const refs=Object.keys(payload.passageText).filter(k=>/^V\d+$/.test(k));
     for (const {id} of body.criteria) {
-      const options=shapes.map(s=>s.properties).filter(p=>p.id.enum.includes(id));
+      const ref=ratings.properties[id].$ref;
+      assert.match(ref,/^#\/\$defs\/(scripture|standard)$/);
+      const def=schema.$defs[ref.split("/").at(-1)];
+      const options=(def.anyOf || [def]).map(s=>s.properties);
+      assert.ok(options.every(p=>!Object.hasOwn(p,"id")));
+      if (options[0].level.type==="integer") assert.equal(Object.keys(options[0])[0],"quote");
       const rated=options.filter(p=>p.level.type==="integer");
       const required=mapped.includes(id);
       assert.equal(rated.length,required && !refs.length ? 0 : 1);
@@ -260,4 +265,15 @@ test("DNA never substitutes a verse for missing, invented or cross-source eviden
   assert.equal(rows[3].verse,"Second mapped line.");
   assert.equal(rows[5].verse,"First mapped line.");
   assert.ok(rows.filter(r=>!r.level).every(r=>!r.quote && !r.verse));
+});
+
+test("application evidence preserves adjacent concrete examples and source text",()=>{
+  const list="- Call your neighbor.\n- Forgive the friend who hurt you.\n";
+  const sermon="Read the command.\n"+list+"A different movement begins.";
+  const options=review.reviewOptions({...body,sermon});
+  const map=JSON.parse(options.messages[0].content).sermon;
+  assert.equal(map.S2,list);
+  assert.equal(Object.values(map).join(""),sermon);
+  assert.match(options.system,/For A5 cite the actual words/);
+  assert.match(options.system,/For C1 pair the textual command/);
 });

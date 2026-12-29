@@ -315,6 +315,10 @@ try {
       }
       if (reply==="concern" && r.id==="B3") r.level=2;
     }
+    if (reply==="repeated") {
+      const six=ratings.filter(r=>["A1","A2","A3","A5","B2","C1"].includes(r.id));
+      return route.fulfill({json:{text:JSON.stringify({ratings:Array.from({length:26},(_,i)=>six[i%6])})}});
+    }
     if (reply==="error") return route.fulfill({status:429,json:{error:true,code:"rate_limit",text:"PRIVATE upstream"}});
     if (reply==="slow") await new Promise(r=>{unblock=r;received();});
     return route.fulfill({json:{text:JSON.stringify({ratings:reply==="partial"?ratings.slice(1):ratings})}});
@@ -544,6 +548,12 @@ try {
   assert.doesNotMatch(await status.innerText(),/PRIVATE/);
   assert.equal(assessments.length,before+1);
   assert.equal(await card.count(),0);
+  reply="repeated";
+  await submit();
+  await status.getByText(/Repeated standards: A1, A2, A3, A5, B2, C1/).waitFor();
+  assert.match(await status.innerText(),/Missing standards: A4, A6, B1, B3.*D8\./);
+  assert.equal(await card.count(),0);
+  assert.equal(assessments.length,before+2);
   reply="concern";
   await dnaSubmit(false);
   assert.match(await overview.innerText(),/Review first.*Gospel clarity/);

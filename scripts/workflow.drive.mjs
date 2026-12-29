@@ -50,7 +50,8 @@ try {
     const originalFetch=globalThis.fetch, originalEnv=process.env;
     try {
       process.env={AI_PROVIDER:"openai",AI_API_KEY:"fixture"};
-      for (const mapped of [false,true]) {
+      for (const scenario of ["unmapped","keyed","duplicate","missing","unknown"]) {
+        const mapped=scenario!=="unmapped";
         let calls=0, response;
         globalThis.fetch=async (_,init)=>{
           calls++;
@@ -62,13 +63,33 @@ try {
             ...rows[index],quote:id==="D1"?source.title:"S1",second:id==="D1"?"S2":"",
             verse:requiresVerse && mapped?"V1":""
           }));
-          return {ok:true,status:200,json:async()=>({output_text:JSON.stringify({ratings})})};
+          const keyed=Object.fromEntries(ratings.reverse().map(({id,...value})=>[id,value]));
+          if (scenario==="missing") delete keyed.D8;
+          if (scenario==="unknown") keyed.PRIVATE=keyed.D8;
+          // Production failure: four repetitions of the six mapped rows plus A1 and A2.
+          const six=["A1","A2","A3","A5","B2","C1"];
+          const repeated=Array.from({length:26},(_,i)=>{
+            const id=six[i%6];
+            return {id,...keyed[id],level:i%6<3?3:4};
+          });
+          const output=scenario==="duplicate"?repeated:mapped?keyed:ratings;
+          return {ok:true,status:200,json:async()=>({output_text:JSON.stringify({ratings:output})})};
         };
         await reviewHandler({method:"POST",headers:{},body:source},{
           status(code){assert.equal(code,200);return this;},json(data){response=data;}
         });
         assert.equal(calls,1);
-        const replay=qa.parseAssessment(response.text,source,"C4",3,"revised");
+        const parseResponse=()=>qa.parseAssessment(response.text,source,"C4",3,"revised");
+        if (scenario==="duplicate") {
+          assert.throws(parseResponse,/Missing standards: A4, A6, B1, B3, B4, B5, C2, C3, C4, C5, C6, C7, D1, D2, D3, D4, D5, D6, D7, D8\. Repeated standards: A1, A2, A3, A5, B2, C1\./);
+          continue;
+        }
+        if (scenario==="missing" || scenario==="unknown") {
+          assert.throws(parseResponse,{message:scenario==="missing"?"Missing standards: D8.":"The reply included an unknown standard."});
+          continue;
+        }
+        const replay=parseResponse();
+        assert.deepEqual(Array.from(replay.rows,r=>r.id),ids);
         assert.equal(replay.rows.filter(r=>r.level).length,mapped?26:20);
         for (const r of replay.rows.filter(r=>["A1","A2","A3","A5","B2","C1"].includes(r.id))) {
           assert.equal(r.verse,mapped?source.passageText:"");

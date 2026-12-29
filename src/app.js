@@ -939,15 +939,34 @@ function assessmentExcerpt(value, source, min, max) {
   return match.test(source) ? "" : first[0];
 }
 
+class AssessmentCoverageError extends Error {}
+
 function parseAssessment(text, input, focus, self, attempt) {
   const result = JSON.parse(text.trim().replace(/^\x60{3}(?:json)?\s*/i,"").replace(/\x60{3}$/,""));
   const list = result?.ratings;
-  if (!Array.isArray(list) || list.length!==input.criteria.length) throw Error("Incomplete review");
+  if (!Array.isArray(list)) throw Error("Incomplete review");
+  const expected = input.criteria.map(c=>c.id);
+  const byId = new Map(), duplicates = new Set();
+  let unknown = false;
+  for (const row of list) {
+    if (!expected.includes(row?.id)) { unknown = true; continue; }
+    if (byId.has(row.id)) duplicates.add(row.id);
+    byId.set(row.id,row);
+  }
+  const missing = expected.filter(key=>!byId.has(key));
+  if (missing.length || duplicates.size || unknown) {
+    if (input.mode!==DNA_VERSION) throw Error("Incomplete review");
+    // Only display known rubric IDs, never arbitrary provider output.
+    const details = [];
+    if (missing.length) details.push("Missing standards: " + missing.join(", ") + ".");
+    if (duplicates.size) details.push("Repeated standards: " + [...duplicates].join(", ") + ".");
+    if (unknown) details.push("The reply included an unknown standard.");
+    throw new AssessmentCoverageError(details.join(" "));
+  }
   const id = genId(), when = Date.now(), revision = revisionOf(input.sermon);
   const field = v=>typeof v==="string" && v.trim().length && v.length<=700;
   const rows = input.criteria.map(c=>{
-    const item = list.find(x=>x?.id===c.id);
-    if (!item) throw Error("Missing criterion");
+    const item = byId.get(c.id);
     const {level,reason,drill,test}=item;
     const row={id:c.id,label:c.label,skill:reviewSkill(c.id,input.mode),report:id,when,
       revision,version:input.mode,attempt,passage:input.passage,self:focus===c.id?self:null,disputed:false,
@@ -4048,8 +4067,10 @@ async function assessManuscript(panel,s) {
       return fail("The draft or review settings changed. No assessment was saved.");
     let report;
     try { report=parseAssessment(text,input,focus,self,attempt); }
-    catch {
-      return fail("No assessment saved. The reply was incomplete or lacked verifiable evidence. Earlier reviews are unchanged.");
+    catch (error) {
+      const detail = error instanceof AssessmentCoverageError ? error.message :
+        "The reply was incomplete or lacked verifiable evidence.";
+      return fail("No assessment saved. " + detail + " Earlier reviews are unchanged.");
     }
     const prior=current.assessments || [];
     current.assessments=[report,...prior];
