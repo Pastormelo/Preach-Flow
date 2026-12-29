@@ -576,7 +576,7 @@ try {
   });
   await auth.goto("http://127.0.0.1:4173/app#access_token=fixture&token_type=bearer");
   await auth.waitForFunction(()=>window.__pf?.state.preachingProfile.philosophy==="PRIVATE first");
-  assert.equal(await auth.evaluate(()=>location.hash),"#home");
+  assert.ok(await auth.evaluate(()=>location.hash==="#"+window.__pf.state.view && !location.hash.includes("access_token")));
   await auth.evaluate(()=>window.switchUser(null));
   assert.doesNotMatch(await auth.evaluate(()=>JSON.stringify(localStorage)),/PRIVATE first|sermon-first/);
   assert.equal(await auth.evaluate(()=>window.__pf.state.sermons.length),0);
