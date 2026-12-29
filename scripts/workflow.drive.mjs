@@ -32,10 +32,67 @@ const start=(ref,date,style)=>{
 };
 try {
   const script=readFileSync("src/app.js","utf8");
-  w.eval(script+'\nwindow.qa={initSupabase,accountKey,LAST_OWNER,mentorRow,saveMentors,reportResult,practiceEvidence,profileSummaryLines,getActive,librarySearchText,guessImportMeta,buildSharePayload,SHARE_KINDS,normalizeSermon,elapsed,timeAdvice,ui,render,phaseNoteText,manuscriptPhaseDef};');
+  w.eval(script+'\nwindow.qa={parseAssessment,assessmentExcerpt,DNA_VERSION,initSupabase,accountKey,LAST_OWNER,mentorRow,saveMentors,reportResult,practiceEvidence,profileSummaryLines,getActive,librarySearchText,guessImportMeta,buildSharePayload,SHARE_KINDS,normalizeSermon,elapsed,timeAdvice,ui,render,phaseNoteText,manuscriptPhaseDef};');
   // Let the initial status and Bible picker requests settle before simulating input.
   await new Promise(resolve=>setImmediate(resolve));
   const qa=w.qa;
+  // Exercise the actual grading boundary with synthetic evidence only.
+  {
+    const ids = [6,5,7,8].flatMap((size,i)=>Array.from({length:size},(_,j)=>"ABCD"[i]+(j+1)));
+    const sermon = "The first movement.\nA second part.\n\nAnother movement starts here.";
+    const source = {mode:qa.DNA_VERSION, complete:true, title:"The gift", sermon,
+      passage:"James 1", passageText:"A sample mapped passage.",
+      criteria:ids.map(id=>({...criterion,id}))};
+    const rows = ids.map(id=>({id,level:3,quote:"The first movement.",second:"",
+      verse:["A1","A2","A3","A5","B2","C1"].includes(id)?source.passageText:"",
+      drill:"Rehearse it.",test:"What changes?",reason:"Supported."}));
+    const set=(id,changes)=>Object.assign(rows.find(r=>r.id===id),changes);
+    set("D1",{quote:source.title,second:"The first movement."});
+    for (const id of ["A2","A3"]) set(id,{verse:""});
+    for (const id of ["A5","B2","B4","B5","C1","C4","C5","D2","D7"])
+      set(id,{quote:"The first...A second part."});
+    for (const id of ["A4","C7","D8"])
+      set(id,{level:4,quote:"The first movement. A second part.",second:"Another movement starts here."});
+    // Flattening the line break must not make a restatement a second example.
+    set("D3",{level:4,quote:"A second part.",second:"The first movement. A second part."});
+    const parse=()=>qa.parseAssessment(JSON.stringify({ratings:rows}),source,"C4",3,"first");
+    const report=parse();
+    assert.equal(report.rows.filter(r=>r.level).length,14);
+    assert.equal(report.rows.find(r=>r.id==="A4").quote,"The first movement.\nA second part.");
+    assert.match(report.rows.find(r=>r.id==="D3").reason,/two verified excerpts/);
+    assert.match(report.rows.find(r=>r.id==="A2").reason,/Scripture citation/);
+    source.sermon += "\nThe first\u00a0movement.";
+    set("D3",{level:4,quote:"The first movement.",second:"The first\u00a0movement."});
+    assert.equal(parse().rows.find(r=>r.id==="D3").level,null);
+    const withheld=report.rows.find(r=>r.id==="C4");
+    assert.equal(withheld.self,3);
+    assert.equal(withheld.level,null);
+    assert.equal(withheld.quote,"");
+    assert.equal(qa.assessmentExcerpt("First line. Next line.","First line.\nNext line. First line.\tNext line.",10,140),"");
+    assert.equal(qa.assessmentExcerpt("Take this step.","Take this other step.",10,140),"");
+    assert.equal(qa.assessmentExcerpt("Take this step.","Take this step!",10,140),"");
+    assert.equal(qa.assessmentExcerpt("Take this step.","Take"+" ".repeat(150)+"this step.",10,140),"");
+    assert.equal(qa.assessmentExcerpt("One (test) + two.","One (test)\u00a0+ two.",10,140),"One (test)\u00a0+ two.");
+    const row=id=>parse().rows.find(r=>r.id===id);
+    source.title="God’s “Good” Gift";
+    set("D1",{quote:"  God's   \"Good\" Gift  "});
+    assert.equal(row("D1").quote,source.title);
+    set("D1",{quote:"God's \"Good\" Gift!"});
+    assert.equal(row("D1").level,null);
+    set("C7",{level:null,quote:"S1",reason:"No explicit call to respond yet."});
+    assert.equal(row("C7").reason,"No explicit call to respond yet.");
+    assert.equal(row("C7").quote,"");
+    const quote="A recurring refrain",second="followed by a response";
+    const pair=quote+" "+second;
+    source.sermon=pair+"\n"+sermon+"\n"+"x".repeat(180)+"\n"+pair;
+    set("D3",{level:4,quote,second,quoteStart:0,secondStart:source.sermon.lastIndexOf(second)});
+    assert.equal(row("D3").level,4);
+    set("D3",{quoteStart:source.sermon.lastIndexOf(quote)});
+    assert.equal(row("D3").level,null);
+    set("D3",{quoteStart:1});
+    assert.equal(row("D3").level,null);
+    console.log("PASS 26-standard evidence replay, source recovery, ambiguity, omissions and self-rating isolation");
+  }
   start("1 John 1:5-10","2030-06-09","No notes");
   const active=qa.getActive;
   assert.equal(active().draftBy,"2030-06-06");

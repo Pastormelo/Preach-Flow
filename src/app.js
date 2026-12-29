@@ -898,14 +898,45 @@ function reviewRequest(s, includeMap, complete) {
     passageText:includeMap && criteria.some(c=>c.id==="faithful" || c.id==="structure" || c.id==="christ") ? mappedText(s) : ""};
 }
 
-function distinctExamples(source,quote,second) {
-  if (typeof second!=="string" || second.trim().length<10 || second.length>700 ||
-      second.trim().includes(quote.trim()) || quote.trim().includes(second.trim())) return false;
-  const first=source.indexOf(quote), other=source.indexOf(second);
+function titleWording(value) {
+  return typeof value==="string" ? value.trim().replace(/\s+/g," ")
+    .replace(/[‘’]/g,"'").replace(/[“”]/g,'"') : "";
+}
+
+function distinctExamples(source,quote,second,positions) {
+  if (typeof second!=="string" || second.trim().length<10 || second.length>700) return false;
+  // Compare wording independently of layout. Keep source offsets in the original text.
+  const wording = text=>text.trim().replace(/\s+/g," ");
+  const a = wording(quote), b = wording(second);
+  if (a.includes(b) || b.includes(a)) return false;
+  // Validate the cited occurrence against the pending draft. A literal without
+  // a position cannot establish separation if it occurs more than once.
+  function locate(value,offset) {
+    if (offset !== undefined) return Number.isSafeInteger(offset) && offset>=0 &&
+      source.slice(offset,offset+value.length)===value ? offset : -1;
+    const pos=source.indexOf(value);
+    return pos===source.lastIndexOf(value) ? pos : -1;
+  }
+  const first=locate(quote,positions?.quoteStart), other=locate(second,positions?.secondStart);
   if (first<0 || other<0) return false;
   const start = first<other ? first+quote.length : other+second.length;
   const end = Math.max(first,other);
   return end>=start && (end-start>=150 || source.slice(start,end).includes("\n"));
+}
+
+// A model may flatten paragraph breaks. Recover only the original continuous
+// span, never altered punctuation, omitted words or a guessed location.
+function assessmentExcerpt(value, source, min, max) {
+  if (typeof value !== "string" || value.length > max) return "";
+  const needle = value.trim().replace(/\s+/g, " ");
+  if (needle.length < min) return "";
+  if (source.includes(value)) return value;
+  const pattern = needle.split(" ").map(word=>word.replace(/[.*+?^${}()|[\]\\]/g,"\\$&")).join("\\s+");
+  const match = new RegExp(pattern,"g");
+  const first = match.exec(source);
+  if (!first || first[0].length > max) return "";
+  match.lastIndex = first.index + 1;
+  return match.test(source) ? "" : first[0];
 }
 
 function parseAssessment(text, input, focus, self, attempt) {
@@ -914,14 +945,13 @@ function parseAssessment(text, input, focus, self, attempt) {
   if (!Array.isArray(list) || list.length!==input.criteria.length) throw Error("Incomplete review");
   const id = genId(), when = Date.now(), revision = revisionOf(input.sermon);
   const field = v=>typeof v==="string" && v.trim().length && v.length<=700;
-  const exact = (v,source,n=10)=>field(v) && v.trim().length>=n && source.includes(v);
   const rows = input.criteria.map(c=>{
     const item = list.find(x=>x?.id===c.id);
     if (!item) throw Error("Missing criterion");
-    const {level,quote,reason,second,verse,drill,test}=item;
+    const {level,reason,drill,test}=item;
     const row={id:c.id,label:c.label,skill:reviewSkill(c.id,input.mode),report:id,when,
       revision,version:input.mode,attempt,passage:input.passage,self:focus===c.id?self:null,disputed:false,
-      level:null,quote:"",second:"",verse:"",drill:"",test:"",reason:"No verifiable evidence. Check this criterion yourself."};
+      level:null,quote:"",second:"",verse:"",drill:"",test:"",reason:""};
     const dna = input.mode===DNA_VERSION;
     if (dna && !input.complete && (c.id==="B3" || c.id==="D8")) {
       return {...row,reason:"Confirm the complete sermon to assess gospel clarity and the conclusion."};
@@ -932,17 +962,22 @@ function parseAssessment(text, input, focus, self, attempt) {
       row.reason="Confirm the passage wording in your map to compare the manuscript with the text.";
       return row;
     }
-    if (level===null && !quote && !verse && !second && field(reason)) return {...row,reason};
-    if (!Number.isInteger(level) || level<1 || level>4 || !field(reason) || !field(drill) || !field(test)) return row;
-    if ((needsVerse || verse) && !exact(verse,input.passageText,5)) return row;
-    const excerpt = value=>exact(value,input.sermon) && (!dna || value.length<=140);
-    if (dna && c.id==="D1") {
-      if (quote!==input.title || !excerpt(second) || second.trim()===quote.trim()) return row;
-      return {...row,level,quote,reason,verse:verse||"",second,drill,test};
-    }
-    if (!excerpt(quote)) return row;
-    if (level===4 && (!excerpt(second) || !distinctExamples(input.sermon,quote,second))) return row;
-    return {...row,level,quote,reason,verse:verse||"",second:level===4?second:"",drill,test};
+    if (level===null && field(reason)) return {...row,reason};
+    if (!Number.isInteger(level) || level<1 || level>4 || !field(reason) || !field(drill) || !field(test))
+      return {...row,reason:"The rating or coaching details were incomplete."};
+    const verse = assessmentExcerpt(item.verse,input.passageText,5,700);
+    if ((needsVerse || item.verse) && !verse)
+      return {...row,reason:"Missing or unverifiable Scripture citation from the mapped passage."};
+    const title = dna && c.id==="D1";
+    const excerpt = value=>assessmentExcerpt(value,input.sermon,10,dna?200:700);
+    const quote = title ? (titleWording(item.quote)===titleWording(input.title) ? input.title : "") : excerpt(item.quote);
+    if (!quote) return {...row,reason:title ? "The cited title did not match." : "Could not verify a continuous manuscript excerpt."};
+    const second = title || level===4 ? excerpt(item.second) : "";
+    if (title && (!second || titleWording(second)===titleWording(quote)))
+      return {...row,reason:"The title needs a separate verified excerpt from the sermon body."};
+    if (!title && level===4 && (!second || !distinctExamples(input.sermon,quote,second,dna?item:undefined)))
+      return {...row,reason:"A 4 requires two verified excerpts from separate parts of the sermon."};
+    return {...row,level,quote,reason,verse,second,drill,test};
   });
   if (!rows.some(r=>r.level)) throw Error("No verifiable ratings");
   return {id,when,revision,version:input.mode,attempt,passage:input.passage,focus,rows,
