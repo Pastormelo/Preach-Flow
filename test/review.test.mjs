@@ -133,15 +133,15 @@ test("GPT-5.2 JSON mode explicitly requests JSON in input, separate from manuscr
 });
 
 test("DNA resolves references against the current input without stitching or crossing sources", async t=>{
-  const sermon = "First continuous example.\nSecond continuous example.\n\n"+"X".repeat(139)+"🌱"+" word".repeat(70);
+  const sermon = "First continuous example.\nSecond continuous example.\n\n"+"X".repeat(199)+"🌱"+" word".repeat(70);
   const passageText = "Scripture wording.\nAnother passage.";
   const ratings = [
-    {id:"A1",level:4,quote:"S1",second:"S2",verse:"V2"},
+    {id:"A1",level:4,quote:" S1 ",second:" s2 ",verse:" V2 "},
     {id:"D1",level:3,quote:"S1",second:"S2"},
     {id:"B4",level:3,quote:"S99999",verse:"S1"},
     {id:"C4",level:3,quote:"S1...S2"},
     {id:"A3",level:3,quote:"V1",verse:""},
-    {id:"D8",level:null,quote:"",reason:"Insufficient evidence."},
+    {id:"D8",level:null,quote:"S1",second:"S2",verse:"V1",drill:"Old",test:"Old",reason:"Insufficient evidence."},
     {id:"C5",level:3,quote:"S1",verse:"S1"},
   ];
   const {request,data}=await simulate(t, review, {...body,title:"S1",sermon,passageText}, "openai",200,
@@ -149,27 +149,69 @@ test("DNA resolves references against the current input without stitching or cro
   const payload=JSON.parse(request.input.at(-1).content);
   const spans=Object.values(payload.sermon);
   assert.equal(spans.join(""),sermon);
-  assert.ok(spans.every(x=>x.length<=140 && x.isWellFormed()));
+  assert.ok(spans.every(x=>x.length<=200 && x.isWellFormed()));
   assert.equal(Object.values(payload.passageText).join(""),passageText);
   const rows=JSON.parse(data.text).ratings;
-  assert.deepEqual(rows[0],{id:"A1",level:4,quote:"First continuous example.",second:"Second continuous example.",verse:"Another passage."});
+  assert.deepEqual(rows[0],{id:"A1",level:4,quote:"First continuous example.",second:"Second continuous example.",verse:"Another passage.",
+    quoteStart:0,secondStart:sermon.indexOf("Second continuous")});
   assert.equal(rows[1].quote,"S1");
   assert.equal(rows[1].second,"Second continuous example.");
   assert.equal(rows[2].level,null);
   assert.equal(rows[3].quote,"S1...S2");
   assert.equal(rows[4].level,null);
   assert.equal(rows[4].quote,"");
-  assert.deepEqual(rows[5],ratings[5]);
+  assert.deepEqual(rows[5],{...ratings[5],quote:"",second:"",verse:"",drill:"",test:""});
   assert.equal(rows[6].level,null);
   assert.match(rows[6].reason,/Scripture/);
 });
 
 test("DNA avoids unquotable tails at the excerpt boundary without dropping source text", () => {
-  for (const size of [140,141,145,149,280,281]) {
+  for (const size of [140,141,145,149,199,200,201,209,280,281,399,400,401]) {
     const sermon = "x".repeat(size)+"\n";
     const options = review.reviewOptions({...body, sermon});
     const spans = Object.values(JSON.parse(options.messages[0].content).sermon);
     assert.equal(spans.join(""), sermon);
-    assert.ok(spans.every(s=>s.length<=140 && s.trim().length>=10), "length "+size);
+    assert.ok(spans.every(s=>s.length<=200 && s.trim().length>=10), "length "+size);
   }
+});
+
+test("DNA checks the cited occurrences of repeated phrases in both directions", async t=>{
+  const left="L".repeat(139), right="R".repeat(100);
+  const pair=left+" "+right;
+  const sermon=pair+"\n"+"M".repeat(190)+"\n"+pair;
+  const ratings=[
+    {id:"D2",level:4,quote:"S4",second:"S5",quoteStart:0},
+    {id:"D3",level:4,quote:"S1",second:"S5",secondStart:140},
+    {id:"D4",level:4,quote:"S5",second:"S1"},
+    {id:"D5",level:4,quote:"S1",second:"S4"},
+  ];
+  const {data}=await simulate(t,review,{...body,sermon},"openai",200,{output_text:JSON.stringify({ratings})});
+  const rows=JSON.parse(data.text).ratings;
+  assert.deepEqual(rows.map(row=>row.level),[null,4,4,null]);
+  assert.match(rows[0].reason,/separate parts/);
+  assert.equal(rows[0].quoteStart,undefined);
+  assert.equal(rows[1].quoteStart,0);
+  assert.equal(rows[1].secondStart,sermon.lastIndexOf(right));
+  assert.equal(rows[2].quoteStart,sermon.lastIndexOf(right));
+});
+
+test("DNA prefers complete sentences and preserves headings, blank lines and short verse tails",()=>{
+  const sentence="We can trust the Lord with every decision we make this week. ";
+  const sermon="Point 1\n\n"+sentence.repeat(450)+"\n"+"x".repeat(139)+"\n\nFinal application.";
+  const passageText="11\nA short verse.\n"+"x".repeat(350)+"God.";
+  const options=review.reviewOptions({...body,sermon,passageText});
+  const payload=JSON.parse(options.messages[0].content);
+  assert.equal(Object.values(payload.sermon).join(""),sermon);
+  assert.equal(Object.values(payload.passageText).join(""),passageText);
+  assert.ok(payload.sermon.S1.startsWith("Point 1\n\nWe"));
+  assert.ok(payload.passageText.V1.startsWith("11\nA"));
+  for (const [key,value] of Object.entries(payload.sermon)) {
+    assert.match(key,/^S\d+$/);
+    assert.ok(value.trim().length>=10 && value.length<=200);
+    if (value.includes("trust")) assert.ok(value.trim().endsWith("."));
+  }
+  for (const value of Object.values(payload.passageText)) assert.ok(value.trim().length>=5 && value.length<=350);
+  const short=review.reviewOptions({...body,sermon:"Point 1",passageText:"11"});
+  assert.deepEqual(short.sources.sermon,{context1:"Point 1"});
+  assert.deepEqual(short.sources.passageText,{context1:"11"});
 });
