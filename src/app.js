@@ -3996,7 +3996,7 @@ async function assessManuscript(panel,s) {
   assessmentPending.add(s.id);
   const button=panel.querySelector("[data-action=report-run]");
   button.disabled=true;
-  status.textContent="Reading your draft… This can take up to five minutes. Keep this draft open and unchanged.";
+  status.textContent="Reading your draft… This can take up to five minutes. Keep this draft open and wait to edit it.";
   try {
     const response=await fetch("./api/review",{method:"POST",headers:{"Content-Type":"application/json",...openAIHeaders()},body,
       signal:AbortSignal.timeout(315000)});
