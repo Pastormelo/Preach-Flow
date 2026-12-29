@@ -55,7 +55,7 @@ test("Review isolates provider thoughts and requests JSON within the review budg
   assert.deepEqual(JSON.parse(data.text),{ratings:[]});
   assert.equal(request.generationConfig.responseMimeType,"application/json");
   const open=await simulate(t,review,body,"openai",200,{output_text:"{}"});
-  assert.equal(open.request.text.format.type,"json_object");
+  assert.equal(open.request.text.format.type,"json_schema");
   const groq=await simulate(t,review,body,"groq",200,{choices:[{message:{content:"{}"}}]});
   assert.equal(groq.request.response_format.type,"json_object");
 });
@@ -113,7 +113,7 @@ test("GPT-5.2 JSON mode explicitly requests JSON in input, separate from manuscr
     const {request, status} = await simulate(t, review, input, "openai", 200, {output_text:'{"ratings":[]}'});
     assert.equal(status, 200);
     assert.equal(request.model, "gpt-5.2");
-    assert.equal(request.text.format.type, "json_object");
+    assert.equal(request.text.format.type, mode==="preaching-dna-1" ? "json_schema" : "json_object");
     const [instruction, evidence] = request.input;
     assert.match(instruction.content, /\bJSON\b/i);
     assert.equal(instruction.role, "developer");
@@ -214,4 +214,50 @@ test("DNA prefers complete sentences and preserves headings, blank lines and sho
   const short=review.reviewOptions({...body,sermon:"Point 1",passageText:"11"});
   assert.deepEqual(short.sources.sermon,{context1:"Point 1"});
   assert.deepEqual(short.sources.passageText,{context1:"11"});
+});
+
+test("DNA constrains the six Scripture ratings to current mapped IDs or an explicit abstention", async t=>{
+  const sermon="Finish these two sentences:\nI will call the neighbor I avoided.\nA separate conclusion.";
+  const mapped=["A1","A2","A3","A5","B2","C1"];
+  for (const passageText of ["First mapped line.\nSecond mapped line.","","11"]) {
+    const {request}=await simulate(t,review,{...body,sermon,passageText},"openai",200,{output_text:'{"ratings":[]}'});
+    const {strict,schema}=request.text.format;
+    assert.equal(strict,true);
+    const {ratings}=schema.properties;
+    assert.equal(ratings.minItems,26);
+    assert.equal(ratings.maxItems,26);
+    const shapes=ratings.items.anyOf;
+    for (const shape of [schema,...shapes]) {
+      assert.equal(shape.additionalProperties,false);
+      assert.deepEqual(shape.required,Object.keys(shape.properties));
+    }
+    const payload=JSON.parse(request.input.at(-1).content);
+    assert.equal(payload.sermon.S1.trim(),"Finish these two sentences:\nI will call the neighbor I avoided.");
+    assert.equal(Object.values(payload.sermon).join(""),sermon);
+    assert.match(request.instructions,/actual concrete action/);
+    const refs=Object.keys(payload.passageText).filter(k=>/^V\d+$/.test(k));
+    for (const {id} of body.criteria) {
+      const options=shapes.map(s=>s.properties).filter(p=>p.id.enum.includes(id));
+      const rated=options.filter(p=>p.level.type==="integer");
+      const required=mapped.includes(id);
+      assert.equal(rated.length,required && !refs.length ? 0 : 1);
+      if (rated.length) assert.deepEqual(rated[0].verse.enum,required ? refs : ["",...refs]);
+      assert.deepEqual(options.find(p=>p.level.type==="null").verse.enum,[""]);
+    }
+  }
+});
+
+test("DNA never substitutes a verse for missing, invented or cross-source evidence",async t=>{
+  const passageText="First mapped line.\nSecond mapped line.";
+  const ratings=["","V99","S1"," V2 ",null,"V1"].map((verse,i)=>({
+    id:["A1","A2","A3","A5","B2","C1"][i],level:3,quote:"S1",verse,reason:"Observation"
+  }));
+  const {data}=await simulate(t,review,{...body,passageText},"openai",200,{output_text:JSON.stringify({ratings})});
+  const rows=JSON.parse(data.text).ratings;
+  assert.deepEqual(rows.map(r=>r.level),[null,null,null,3,null,3]);
+  assert.match(rows[0].reason,/No mapped Scripture/);
+  assert.match(rows[1].reason,/Unverifiable Scripture/);
+  assert.equal(rows[3].verse,"Second mapped line.");
+  assert.equal(rows[5].verse,"First mapped line.");
+  assert.ok(rows.filter(r=>!r.level).every(r=>!r.quote && !r.verse));
 });
