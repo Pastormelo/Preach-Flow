@@ -73,6 +73,24 @@ try {
     assert.equal(qa.assessmentExcerpt("Take this step.","Take this step!",10,140),"");
     assert.equal(qa.assessmentExcerpt("Take this step.","Take"+" ".repeat(150)+"this step.",10,140),"");
     assert.equal(qa.assessmentExcerpt("One (test) + two.","One (test)\u00a0+ two.",10,140),"One (test)\u00a0+ two.");
+    const row=id=>parse().rows.find(r=>r.id===id);
+    source.title="God’s “Good” Gift";
+    set("D1",{quote:"  God's   \"Good\" Gift  "});
+    assert.equal(row("D1").quote,source.title);
+    set("D1",{quote:"God's \"Good\" Gift!"});
+    assert.equal(row("D1").level,null);
+    set("C7",{level:null,quote:"S1",reason:"No explicit call to respond yet."});
+    assert.equal(row("C7").reason,"No explicit call to respond yet.");
+    assert.equal(row("C7").quote,"");
+    const quote="A recurring refrain",second="followed by a response";
+    const pair=quote+" "+second;
+    source.sermon=pair+"\n"+sermon+"\n"+"x".repeat(180)+"\n"+pair;
+    set("D3",{level:4,quote,second,quoteStart:0,secondStart:source.sermon.lastIndexOf(second)});
+    assert.equal(row("D3").level,4);
+    set("D3",{quoteStart:source.sermon.lastIndexOf(quote)});
+    assert.equal(row("D3").level,null);
+    set("D3",{quoteStart:1});
+    assert.equal(row("D3").level,null);
     console.log("PASS 26-standard evidence replay, source recovery, ambiguity, omissions and self-rating isolation");
   }
   start("1 John 1:5-10","2030-06-09","No notes");
