@@ -899,8 +899,11 @@ function reviewRequest(s, includeMap, complete) {
 }
 
 function distinctExamples(source,quote,second) {
-  if (typeof second!=="string" || second.trim().length<10 || second.length>700 ||
-      second.trim().includes(quote.trim()) || quote.trim().includes(second.trim())) return false;
+  if (typeof second!=="string" || second.trim().length<10 || second.length>700) return false;
+  // Compare wording independently of layout. Keep source offsets in the original text.
+  const wording = text=>text.trim().replace(/\s+/g," ");
+  const a = wording(quote), b = wording(second);
+  if (a.includes(b) || b.includes(a)) return false;
   const first=source.indexOf(quote), other=source.indexOf(second);
   if (first<0 || other<0) return false;
   const start = first<other ? first+quote.length : other+second.length;
