@@ -61,6 +61,9 @@ try {
     assert.equal(report.rows.find(r=>r.id==="A4").quote,"The first movement.\nA second part.");
     assert.match(report.rows.find(r=>r.id==="D3").reason,/two verified excerpts/);
     assert.match(report.rows.find(r=>r.id==="A2").reason,/Scripture citation/);
+    source.sermon += "\nThe first\u00a0movement.";
+    set("D3",{level:4,quote:"The first movement.",second:"The first\u00a0movement."});
+    assert.equal(parse().rows.find(r=>r.id==="D3").level,null);
     const withheld=report.rows.find(r=>r.id==="C4");
     assert.equal(withheld.self,3);
     assert.equal(withheld.level,null);
