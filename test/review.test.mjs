@@ -163,3 +163,13 @@ test("DNA resolves references against the current input without stitching or cro
   assert.equal(rows[6].level,null);
   assert.match(rows[6].reason,/Scripture/);
 });
+
+test("DNA avoids unquotable tails at the excerpt boundary without dropping source text", () => {
+  for (const size of [140,141,145,149,280,281]) {
+    const sermon = "x".repeat(size)+"\n";
+    const options = review.reviewOptions({...body, sermon});
+    const spans = Object.values(JSON.parse(options.messages[0].content).sermon);
+    assert.equal(spans.join(""), sermon);
+    assert.ok(spans.every(s=>s.length<=140 && s.trim().length>=10), "length "+size);
+  }
+});
