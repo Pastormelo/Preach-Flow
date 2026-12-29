@@ -133,3 +133,39 @@ try {
   assert.deepEqual(errors,[]);
   console.log("PASS sermon workflow, private writing, all share payloads, notes, timers, imports, search, logos and rehearsal.");
 }finally{await new Promise(resolve=>setImmediate(resolve));w.close();}
+// Supabase reads implicit Google returns asynchronously, after the initial render.
+for (const failConfig of [false,true]) {
+  const callback="#access_token=fixture&refresh_token=fixture&token_type=bearer";
+  const w=new JSDOM('<div id="app"></div>',{runScripts:"outside-only",url:"http://localhost/app"+callback,pretendToBeVisual:true}).window;
+  try {
+    w.scrollTo=()=>{};
+    w.HTMLElement.prototype.scrollIntoView=()=>{};
+    let release,seen=false;
+    const ready=new Promise(resolve=>{release=resolve});
+    w.fetch=async url=>{
+      if(url==="./api/config"){
+        await ready;
+        if(failConfig) throw Error("offline");
+        return {ok:true,json:async()=>({supabaseUrl:"stub",supabaseAnonKey:"mock"})};
+      }
+      return {ok:true,json:async()=>({})};
+    };
+    w.supabase={createClient:()=>({auth:{
+      async getSession(){
+        await Promise.resolve();
+        seen=w.location.hash===callback;
+        return {data:{session:null}};
+      },
+      onAuthStateChange(){}
+    }})};
+    w.eval(readFileSync("src/app.js","utf8"));
+    w.__pf.render();
+    assert.ok(w.location.hash===callback,"startup replaced the sign-in fragment before session initialization");
+    release();
+    await new Promise(resolve=>setImmediate(resolve));
+    assert.equal(seen,!failConfig);
+    assert.equal(w.location.hash,"#home");
+    assert.equal(w.history.length,1);
+  } finally { w.close(); }
+}
+console.log("PASS delayed sign-in callback and cleanup when configuration fails");

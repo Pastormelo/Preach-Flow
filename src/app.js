@@ -1907,9 +1907,12 @@ const BRAND_MARKS = [
 // Browser history mirrors the current view, so Back moves between app
 // pages instead of ejecting to the marketing homepage.
 let lastHistoryView = null;
+// Supabase consumes the OAuth fragment after config and its SDK load.
+// Keep navigation from replacing it during startup, including extra renders.
+let authReturnPending = /(?:^#|&)(?:access_token|error|error_description)=/.test(window.location.hash);
 
 function syncHistory() {
-  if (state.view === lastHistoryView) return;
+  if (authReturnPending || state.view === lastHistoryView) return;
   try {
     const method = lastHistoryView === null ? "replaceState" : "pushState";
     window.history[method]({ view: state.view }, "", `#${state.view}`);
@@ -12248,6 +12251,9 @@ async function loadGoogleConfig() {
     ui.auth.configured = false;
     ui.auth.status = "Login config unavailable";
     ui.auth.statusKey = "missing";
+  } finally {
+    // Also clear the callback from history if setup failed or was unavailable.
+    authReturnPending = false;
   }
   render();
 }
@@ -12298,6 +12304,7 @@ async function initSupabase(config) {
   });
 
   const { data } = await ui.auth.client.auth.getSession();
+  authReturnPending = false;
   const client = ui.auth.client;
   function changeSession(event, session) {
     const next = session?.user?.id || null;
