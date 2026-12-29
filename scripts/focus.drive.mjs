@@ -323,7 +323,7 @@ try {
     }
     if (reply==="error") return route.fulfill({status:429,json:{error:true,code:"rate_limit",text:"PRIVATE upstream"}});
     if (reply==="slow") await new Promise(r=>{unblock=r;received();});
-    return route.fulfill({json:{text:JSON.stringify({ratings:reply==="partial"?ratings.slice(1):ratings})}});
+    return route.fulfill({json:{text:JSON.stringify({ratings:reply==="partial"?ratings.slice(1):ratings,growthPriority:"C4"})}});
   });
   const report=p.locator("[data-report]");
   const form=report.locator(".report-form");
@@ -497,7 +497,8 @@ try {
   assert.match(await totals.innerText(),/Recording only/);
   assert.match(await card.locator(".dna-strength").innerText(),/Strength to preserve/);
   assert.match(await card.innerText(),/The gift · Confirmed complete/);
-  assert.match(await card.locator(".report-focus").innerText(),/Conclusion and resolution/);
+  assert.match(await card.locator(".dna-personal").innerText(),/Your practice focus · Conclusion and resolution/);
+  assert.match(await card.locator(".report-focus").innerText(),/Practical specificity/);
   await card.locator('[data-area="B"] > summary').click();
   await row("B3").locator("summary").click();
   await row("B3").locator("[data-action=report-dispute]").click();
@@ -506,6 +507,8 @@ try {
   await p.reload();await go("editor");await report.locator(":scope > summary").click();
   assert.match(await totals.innerText(),/60.8 \/ 81 points observed/);
   assert.match(await overview.innerText(),/Disputed/);
+  assert.match(await card.locator(".report-focus").innerText(),/Practical specificity/);
+  assert.match(await card.locator(".dna-personal").innerText(),/Conclusion and resolution/);
   await guide();
   await memory.locator(":scope > summary").click();
   await act("growth-filter").selectOption("Conclusion");

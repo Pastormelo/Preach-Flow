@@ -32,14 +32,14 @@ const start=(ref,date,style)=>{
 };
 try {
   const script=readFileSync("src/app.js","utf8");
-  w.eval(script+'\nwindow.qa={parseAssessment,assessmentExcerpt,DNA_VERSION,initSupabase,accountKey,LAST_OWNER,mentorRow,saveMentors,reportResult,practiceEvidence,profileSummaryLines,getActive,librarySearchText,guessImportMeta,buildSharePayload,SHARE_KINDS,normalizeSermon,elapsed,timeAdvice,ui,render,phaseNoteText,manuscriptPhaseDef};');
+  w.eval(script+'\nwindow.qa={dnaPriority,dnaSummary,parseAssessment,assessmentExcerpt,DNA_VERSION,initSupabase,accountKey,LAST_OWNER,mentorRow,saveMentors,reportResult,practiceEvidence,profileSummaryLines,getActive,librarySearchText,guessImportMeta,buildSharePayload,SHARE_KINDS,normalizeSermon,elapsed,timeAdvice,ui,render,phaseNoteText,manuscriptPhaseDef};');
   // Let the initial status and Bible picker requests settle before simulating input.
   await new Promise(resolve=>setImmediate(resolve));
   const qa=w.qa;
   // Exercise the actual grading boundary with synthetic evidence only.
   {
     const ids = [6,5,7,8].flatMap((size,i)=>Array.from({length:size},(_,j)=>"ABCD"[i]+(j+1)));
-    const sermon = "The first movement.\nA second part.\n\nAnother movement starts here.";
+    const sermon = "The first movement.\nA second part.\n\nAn intervening discussion.\nAnother movement starts here.";
     const source = {mode:qa.DNA_VERSION, complete:true, title:"The gift", sermon,
       passage:"James 1", passageText:"A sample mapped passage.",
       criteria:ids.map(id=>({...criterion,id}))};
@@ -166,6 +166,38 @@ try {
       source.sermon=a+left+"\nA separate movement begins here.\n"+b+right;
       assert.equal(row("C1").level,4);
     }
+    // Fourth assessment replay, using substitute text for the private manuscript.
+    const four = new Set(["A5","C5","C7","D1","D2","D3","D5","D7","D8"]);
+    const primary="Main idea: Patient listening makes room for wisdom.";
+    const echo="Remember this. Patient listening makes room for wisdom!";
+    const start="The first story reveals the cost of haste.";
+    const next="The letter opens with that same problem.";
+    const end="Tomorrow, give your coworker time to finish speaking.";
+    source.sermon=[primary,start,next,"Notice how the writer develops the command.",echo,end].join("\n");
+    source.title="Who is listening?";
+    source.passageText="Be quick to listen.\nBe slow to speak.";
+    const replayRows=ids.map(id=>({id,level:four.has(id)?4:3,reason:"Supported.",drill:"Rehearse.",test:"What changes?",
+      quote:id==="D1"?source.title:start,second:four.has(id)?end:"",
+      verse:["A1","A2","A3","A5","B2","C1"].includes(id)?"Be quick to listen.":""}));
+    const replay=(focus="C4",growthPriority="B2")=>qa.parseAssessment(JSON.stringify({ratings:replayRows,growthPriority}),source,focus,3,"revised");
+    const priority=a=>qa.dnaPriority(a,qa.dnaSummary(a)).id;
+    assert.equal(qa.dnaSummary(replay()).earned,69.25);
+    assert.equal(priority(replay()),"B2");
+    assert.equal(priority(replay("D3")),"B2");
+    assert.equal(priority(replay("D3","D8")),"A1");
+    const change=(id,edit)=>Object.assign(replayRows.find(r=>r.id===id),edit);
+    change("D3",{quote:primary,second:echo});
+    change("D2",{quote:start,second:next});
+    change("A3",{reason:"The phrase “slow to speak” supplies the contrast."});
+    change("B2",{quote:"24 Be quick to listen."});
+    source.sermon+="\n24 Be quick to listen.";
+    const guarded=replay();
+    for(const id of ["D3","D2","B2"]) assert.equal(guarded.rows.find(r=>r.id===id).level,null);
+    assert.equal(guarded.rows.find(r=>r.id==="A3").checkVerse,true);
+    assert.equal(priority(guarded),"A1");
+    change("B3",{level:2});
+    assert.equal(priority(replay()),"B3");
+    console.log("PASS fourth assessment score, repetition, adjacent lines, verse relevance and independent coaching");
     console.log("PASS 26-standard evidence replay, source recovery, ambiguity, omissions and self-rating isolation");
   }
   start("1 John 1:5-10","2030-06-09","No notes");

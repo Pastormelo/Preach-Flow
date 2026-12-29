@@ -133,11 +133,11 @@ test("GPT-5.2 JSON mode explicitly requests JSON in input, separate from manuscr
 });
 
 test("DNA resolves references against the current input without stitching or crossing sources", async t=>{
-  const sermon = "First continuous example.\nSecond continuous example.\n\n"+"X".repeat(199)+"🌱"+" word".repeat(70);
+  const sermon = "First continuous example.\nA new section begins.\nSecond continuous example.\n\n"+"X".repeat(199)+"🌱"+" word".repeat(70);
   const passageText = "Scripture wording.\nAnother passage.";
   const ratings = [
-    {id:"A1",level:4,quote:" S1 ",second:" s2 ",verse:" V2 "},
-    {id:"D1",level:3,quote:"S1",second:"S2"},
+    {id:"A1",level:4,quote:" S1 ",second:" s3 ",verse:" V2 "},
+    {id:"D1",level:3,quote:"S1",second:"S3"},
     {id:"B4",level:3,quote:"S99999",verse:"S1"},
     {id:"C4",level:3,quote:"S1...S2"},
     {id:"A3",level:3,quote:"V1",verse:""},
@@ -330,4 +330,34 @@ test("shared Scripture definitions bound enum counts and reject invalid verse ID
     }
     assert.equal(JSON.parse(data.text).ratings[0].level,null);
   }
+});
+
+test("DNA requires independent evidence beyond a repeated thesis or adjacent lines",async t=>{
+  const sermon=["Main idea: Generosity makes room for our neighbors.",
+    "An illustration about listening at the door.",
+    "That story introduces our reading today.",
+    "Notice the challenge in the second paragraph.",
+    "Remember this. Generosity makes room for our neighbors!",
+    "Look at verse 18. The one who hears these words and acts on them.",
+    "A different part of the argument begins here.",
+    "He hears these words of mine and acts on them.",
+    "Another example from the closing section.",
+    "Invite a lonely coworker for dinner on Friday."].join("\n");
+  const pairs=[[1,5],[5,1],[2,3],[3,2],[6,8],[8,6],[2,10],[10,2]];
+  const ratings=Object.fromEntries(pairs.map(([a,b],i)=>[i===7?"C7":"D"+(i+2),{
+    level:4,quote:"S"+a,second:"S"+b,verse:"V1",reason:"Different examples.",drill:"Practice.",test:"Apply?"
+  }]));
+  const {data,request}=await simulate(t,review,{...body,sermon,passageText:"Be generous."},"openai",200,
+    {output_text:JSON.stringify({ratings,growthPriority:"C2"})});
+  const result=JSON.parse(data.text);
+  assert.deepEqual(result.ratings.map(r=>r.level),[null,null,null,null,null,null,4,4]);
+  assert.ok(result.ratings.slice(0,6).every(r=>!r.quote && !r.second && !r.verse));
+  assert.equal(result.growthPriority,"C2");
+  const schema=request.text.format.schema;
+  assert.deepEqual(schema.required,["ratings","growthPriority"]);
+  const allowed=new RegExp(schema.properties.growthPriority.pattern);
+  assert.ok(body.criteria.every(c=>allowed.test(c.id)) && allowed.test("") && !allowed.test("E1"));
+  assert.match(request.instructions,/third and fourth anchors/);
+  assert.match(request.instructions,/B2 the warning or promise/);
+  assert.doesNotMatch(JSON.stringify(request.input),/growthPriority/);
 });
