@@ -108,8 +108,11 @@ function citationIndex(text, prefix, limit) {
     while (start < line.length) {
       let end = Math.min(start + limit, line.length);
       if (end < line.length) {
+        // Balance the final pair instead of leaving a newline or a few
+        // characters that cannot meet the citation minimum on their own.
+        if (line.length - end < 20) end = start + Math.ceil((line.length - start) / 2);
         const space = start + line.slice(start,end).lastIndexOf(" ");
-        if (space >= start + limit / 2) end = space + 1;
+        if (space >= start + (end - start) / 2) end = space + 1;
         if (/[\uD800-\uDBFF]/.test(line[end - 1])) end--;
       }
       spans[prefix + ++id] = line.slice(start, end);
