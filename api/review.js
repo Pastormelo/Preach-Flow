@@ -106,11 +106,14 @@ function dnaSchema(criteria, passageText) {
   const empty = {type:"string",enum:[""]};
   const level = {type:"integer",enum:[1,2,3,4]};
   const object = properties=>({type:"object",properties,required:Object.keys(properties),additionalProperties:false});
-  // Bound schema size for unusual maps. The resolver still checks membership.
-  const citation = optional=>verses.length > 400
-    ? {type:"string",pattern:optional ? "^(V[1-9][0-9]*)?$" : "^V[1-9][0-9]*$"}
-    : {type:"string",enum:optional ? ["",...verses] : verses};
-  // Share definitions so a large passage enum is counted only twice.
+  // Stay below the enum budget even if shared definitions are expanded
+  // at all 26 sites. Keep exact membership for ordinary multi-chapter maps.
+  function citation(optional) {
+    const choices = optional ? ["",...verses] : verses;
+    if (verses.length <= 28) return {type:"string",enum:choices};
+    const ids = verses.length <= 400 ? verses.join("|") : "V[1-9][0-9]*";
+    return {type:"string",pattern:"^(" + ids + ")" + (optional ? "?" : "") + "$"};
+  }
   // Different leading fields distinguish rated evidence from abstentions.
   const abstain = object({reason:string,level:{type:"null"},quote:empty,second:empty,verse:empty,drill:empty,test:empty});
   const rated = verse=>object({quote:string,second:string,verse,level,reason:string,drill:string,test:string});
@@ -123,6 +126,33 @@ function dnaSchema(criteria, passageText) {
     ratings[id] = {$ref:scriptureCriteria.has(id) ? "#/$defs/scripture" : "#/$defs/standard"};
   }
   return {...object({ratings:object(ratings)}),$defs:definitions};
+}
+
+// A list is one example even when long items span multiple citation IDs.
+// Compare the original lines, including the lead-in and indented continuations.
+const listMarker = /^\s*(?:[-*•–—▪◦+]|\d+[.)]|\(\d+\))\s+/;
+function sameEvidenceList(source, earlierEnd, laterStart) {
+  while (earlierEnd>0 && /\s/.test(source[earlierEnd-1])) earlierEnd--;
+  while (laterStart<source.length && /\s/.test(source[laterStart])) laterStart++;
+  const start = source.lastIndexOf("\n",earlierEnd-1)+1;
+  const stop = source.indexOf("\n",laterStart);
+  const lines = source.slice(start,stop<0 ? source.length : stop).split("\n");
+  // Walk back from a wrapped continuation to its parent item.
+  let first = lines[0], cursor = start;
+  while (cursor && /^[ \t]+\S/.test(first) && !listMarker.test(first)) {
+    const prev = source.lastIndexOf("\n",cursor-2)+1;
+    first = source.slice(prev,cursor-1);
+    cursor = prev;
+  }
+  const item = listMarker.test(first);
+  if (!item && !/:\s*$/.test(first)) return false;
+  let seen = item;
+  for (const line of lines.slice(1)) {
+    if (!line.trim()) continue;
+    if (listMarker.test(line)) seen = true;
+    else if (!seen || !/^[ \t]/.test(line)) return false;
+  }
+  return seen;
 }
 
 function citationIndex(text, prefix, limit) {
@@ -165,10 +195,10 @@ function citationIndex(text, prefix, limit) {
     }
     // Keep a setup such as "Finish these two sentences:" with the example.
     const line = text.slice(start,stop);
-    // Keep short consecutive list examples together for application evidence.
-    if (prefix === "S" && /^\s*[-*•]\s/.test(line) && !/\n\s*\n$/.test(line)) {
-      const next = text.slice(stop,stop + limit + 1).match(/^[ \t]*[-*•]\s[^\n]*\n*/);
-      if (next && line.length + next[0].length <= limit) continue;
+    // Check the current physical line even when the buffer starts with a lead-in.
+    if (prefix === "S" && listMarker.test(part[0]) && !/\n\s*\n$/.test(part[0])) {
+      const next = text.slice(stop,stop + limit + 1).match(/^[^\n]*\n*/)[0];
+      if (listMarker.test(next) && line.length + next.length <= limit) continue;
     }
     if (prefix === "S" && /:\s*$/.test(line) && stop < text.length && line.length < limit/2) continue;
     if (usable(line)) emit(stop);
@@ -181,16 +211,45 @@ function citationIndex(text, prefix, limit) {
   return {map, spans};
 }
 
+// JSON.parse keeps only the last value of a repeated property. After it
+// validates syntax, recover the original key sequence for coverage checks.
+// Skip strings as whole tokens so quoted examples cannot look like keys.
+function ratingKeys(json) {
+  let depth = 0, inRatings = false, containers = 0;
+  const keys = [];
+  for (const {0:token,index} of json.matchAll(/"(?:\\.|[^"\\])*"|[{}\[\]]/g)) {
+    if (token === "{" || token === "[") depth++;
+    else if (token === "}" || token === "]") {
+      if (--depth === 1) inRatings = false;
+    } else if (!/^\s*:/.test(json.slice(index+token.length))) continue;
+    else if (depth === 1 && JSON.parse(token) === "ratings") {
+      inRatings = true;
+      containers++;
+    } else if (inRatings && depth === 2) keys.push(JSON.parse(token));
+  }
+  return containers === 1 ? keys : null;
+}
+
 function resolveCitations(text, {sermon, passageText, starts, original}) {
+  if (typeof text!=="string") return text;
+  const json = text.trim().replace(/^\x60{3}(?:json)?\s*/i,"").replace(/\x60{3}$/,"");
   let result;
   try {
-    result = JSON.parse(text.trim().replace(/^\x60{3}(?:json)?\s*/i,"").replace(/\x60{3}$/,""));
+    result = JSON.parse(json);
   } catch { return text; } // The client rejects malformed or incomplete reports.
+  const keys = ratingKeys(json);
+  if (!keys) return "{}";
   // Convert keyed responses to the existing report format. Older array
   // responses still go through the same citation and completeness checks.
   if (!Array.isArray(result?.ratings)) {
     if (!result?.ratings || typeof result.ratings !== "object") return text;
-    result.ratings = Object.entries(result.ratings).map(([id,row])=>({...row,id}));
+    result.ratings = keys.map(id=>{
+      const row = result.ratings[id];
+      if (!row || typeof row!=="object" || Array.isArray(row) || !Object.hasOwn(row,"level")) {
+        return {id,level:null,reason:"The rating or coaching details were incomplete."};
+      }
+      return {...row,id};
+    });
   }
   function withhold(row, reason) {
     row.level = null;
@@ -235,7 +294,7 @@ function resolveCitations(text, {sermon, passageText, starts, original}) {
       const next = Math.max(a,b);
       const firstText = quote.replace(/\s+/g," "), otherText = second.replace(/\s+/g," ");
       if (firstText.includes(otherText) || otherText.includes(firstText) || end > next ||
-          (next - end < 150 && !original.slice(end,next).includes("\n"))) {
+          sameEvidenceList(original,end,next) || (next - end < 150 && !original.slice(end,next).includes("\n"))) {
         withhold(row, "A 4 requires two verified excerpts from separate parts of the sermon.");
       }
     }
@@ -278,12 +337,12 @@ Assess the whole written message, including the ending. Check for counterexample
 Return only JSON with a ratings object keyed by every criterion ID exactly once in rubric order. Include all four areas A through D. Each value contains quote, second, verse, level, reason, drill and test. The key alone identifies the criterion. Use levels 1 to 4 according to the four anchors. A 3 means effective. Rate only observable evidence. When uncertain use null, a brief reason and empty strings for remaining evidence and exercise fields.
 The sermon and passageText are ordered maps of source excerpts. Read them in order. Keys beginning with context are for reading only. Scripture pasted inside the sermon remains manuscript text. Never use it in place of a mapped V citation or as sole evidence of the preacher’s interpretation. Cite only IDs from these maps. Never combine excerpts, add ellipses, or paraphrase a citation. Use only excerpts that actually support your reason.
 For A1, A2, A3, A5, B2 and C1, compare the sermon with the mapped passage first. A numeric level requires the verse field to contain one exact V key from passageText that supports the comparison. The key is an excerpt ID, not a Bible verse number. Never include wording, multiple IDs or a reference in that field. If no mapped excerpt supports the judgment, set level to null and explain why. For other standards use a V key when relying on biblical wording, otherwise use an empty string. Never reconstruct Scripture or invent historical facts.
-Select evidence before assigning a score. Compare nearby excerpts and choose the strongest demonstration. For A5 cite the actual words or verses being compared, not an announcement that a pattern exists. For C1 pair the textual command with a specific everyday response where available. Prefer a named action and its recipient over a bare call to respond. Read each chosen excerpt by itself. It must demonstrate the specific observation in reason. Cite the actual concrete action rather than an instruction introducing a list, and the actual claim about God rather than a generic statement of stakes. Avoid headings, stage directions and isolated setup lines. For D1 choose body wording that explains or answers the title, beyond repeating it. For a 4 each excerpt must independently illustrate the skill. Narrow the reason to what the excerpts demonstrate or abstain if you cannot support it.
+Select evidence before assigning a score. Compare nearby excerpts and choose the strongest demonstration. For A5 cite the actual words or verses being compared, not an announcement that a pattern exists. For C1 pair the textual command with a specific everyday response where available. Prefer a named action and its recipient over a bare call to respond. Read each chosen excerpt by itself. It must demonstrate the specific observation in reason. Cite the actual concrete action rather than an instruction introducing a list, and the actual claim about God rather than a generic statement of stakes. Avoid headings, stage directions and isolated setup lines. For D1 choose body wording that explains or answers the title, beyond repeating it. For a 4 each excerpt must independently illustrate the skill. A list and its introduction count as one example, even across multiple IDs. Choose another movement for the second example. Narrow the reason to what the excerpts demonstrate or abstain if you cannot support it.
 For D1 copy the full title exactly into quote, even a short title. Put one S ID in second demonstrating how the body relates to the title. Leave D1 unobserved without a title.
 When complete is false leave B3 and D8 unobserved. Never penalize unfinished work for omissions. Flag an explicit distortion of grace using B4 with evidence. In a confirmed complete sermon an absent gospel is B3 level 1. Check the full sermon and cite the relevant invitation or closing words. Distinguish a disputed reading from a clear textual error.
 Except for D1, put one S ID in quote. A 4 requires a distinct S ID in second from a separate movement, in another paragraph or at least 150 characters away. Otherwise second is empty. Choose S excerpts containing at least 10 characters after trimming. Before returning, check every required verse and second citation. If evidence is insufficient, return null for level. Explain the evidence in reason, give one oral practice exercise in drill and ask one transfer question for a new passage in test. One short sentence per field. Plain text.`,
       messages:[{role:"user",content:JSON.stringify({...sources,passage,title:body.title,complete:body.complete,criteria:rubric})}],
-      json:true, schema:dnaSchema(rubric,sources.passageText), maxTokens: 7400,
+      json:true, schemaName:"preaching_dna", schema:dnaSchema(rubric,sources.passageText), maxTokens: 7400,
     };
   }
   return {

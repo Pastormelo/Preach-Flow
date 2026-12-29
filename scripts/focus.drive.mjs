@@ -305,6 +305,8 @@ try {
       if (reply==="split" && r.id==="B3") Object.assign(r,{level:4,quote:"The opening",second:"of the manuscript."});
       if (reply==="serious" && ["A2","A3","B4"].includes(r.id)) r.level=1;
       if (["A1","A2","A3","A5","B2","C1"].includes(r.id) && input.passageText) r.verse="sample Scripture wording";
+      if (reply==="list" && r.id==="C1") Object.assign(r,{level:4,quote:"Love your enemies.",second:"Pray for persecutors."});
+      if (reply==="list" && r.id==="C5") r.quote=input.sermon;
       if (reply==="citations") {
         if (r.id==="A2") r.verse="";
         if (r.id==="A3") r.verse="This is invented.";
@@ -539,6 +541,20 @@ try {
   assert.match(await row("D8").textContent(),/Not enough evidence/);
   assert.match(await row("C5").textContent(),/3\/4/);
   assert.equal(await row("C5").locator("blockquote").first().textContent(),assessments.at(-1).sermon);
+  await create("John 11:1-10"); await setWork();
+  await p.evaluate(()=>{
+    const {state,render}=window.__pf;
+    const s=state.sermons.find(x=>x.id===state.activeId);
+    s.notes.manuscript="<p>The opening of the manuscript.</p><p>Obedience looks like:</p><p>1. Love your enemies.</p><p>2. Pray for persecutors.</p><p>3. Forgive.</p>";
+    render();
+  });
+  await openReport();
+  reply="list";await dnaSubmit();
+  assert.match(await row("C1").textContent(),/two verified excerpts/);
+  assert.match(await row("C5").textContent(),/3\/4/);
+  const examples=row("C5").locator("blockquote").first();
+  assert.match(await examples.textContent(),/enemies\.\s*\n2\./);
+  assert.equal(await examples.evaluate(el=>getComputedStyle(el).whiteSpace),"pre-line");
   await newDraft(4);
   reply="error";
   await form.locator("[data-report-attempt]").selectOption("first");

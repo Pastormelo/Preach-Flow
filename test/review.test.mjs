@@ -277,3 +277,57 @@ test("application evidence preserves adjacent concrete examples and source text"
   assert.match(options.system,/For A5 cite the actual words/);
   assert.match(options.system,/For C1 pair the textual command/);
 });
+
+test("DNA treats a lead-in and list as one example across IDs in either order",async t=>{
+  for (const marker of ["- ","• ","1. ","2) ","(3) ","  * "]) {
+    const short="Obedience looks like:\n"+marker+"Love your enemies.\n"+marker+"Pray for persecutors.\n"+marker+"Forgive.";
+    const index=sermon=>JSON.parse(review.reviewOptions({...body,sermon}).messages[0].content).sermon;
+    assert.deepEqual(index(short),{S1:short});
+    const sermon=short+"\n"+marker+"Help your neighbor. ".repeat(12)+"\n"+marker+"Forgive your brother.\nA new movement begins here.\n"+marker+"Visit a friend in need.";
+    const map=index(sermon);
+    assert.equal(Object.values(map).join(""),sermon);
+    assert.ok(Object.values(map).every(s=>s.length<=200));
+    const find=phrase=>Object.keys(map).find(k=>map[k].includes(phrase));
+    const first=find("Love your enemies"),last=find("Forgive your brother"),other=find("Visit a friend");
+    assert.ok(first && last && other && first!==last);
+    const ratings=[[first,last],[last,first],[first,other],[other,first]].map(([quote,second],i)=>({id:"D"+(i+2),level:4,quote,second}));
+    const {data}=await simulate(t,review,{...body,sermon},"openai",200,{output_text:JSON.stringify({ratings})});
+    const rows=JSON.parse(data.text).ratings;
+    assert.deepEqual(rows.map(r=>r.level),[null,null,4,4]);
+    assert.match(rows[0].reason,/separate parts/);
+    assert.equal(rows[0].quote,"");
+  }
+});
+
+test("malformed keyed Scripture rows are distinct from missing Scripture evidence",async t=>{
+  const ratings={A1:null,A2:[],A3:"wrong",A5:{},B2:{level:3,verse:""},C1:{level:null,reason:'See "A1": {example}'}};
+  const {data}=await simulate(t,review,body,"openai",200,{output_text:JSON.stringify({ratings})});
+  const rows=JSON.parse(data.text).ratings;
+  assert.equal(rows.length,6);
+  for (const r of rows.slice(0,4)) {
+    assert.equal(r.level,null);
+    assert.match(r.reason,/incomplete/);
+  }
+  assert.match(rows[4].reason,/No mapped Scripture/);
+  assert.equal(rows[5].reason,ratings.C1.reason);
+});
+
+test("shared Scripture definitions bound enum counts and reject invalid verse IDs",async t=>{
+  for (const n of [17,28,29,40,200,400,401,450]) {
+    const passageText="A mapped verse.\n".repeat(n);
+    const ratings={A1:{level:3,verse:"V"+(n+1),quote:"S1"}};
+    const {request,data}=await simulate(t,review,{...body,passageText},"openai",200,{output_text:JSON.stringify({ratings})});
+    const {schema,name}=request.text.format;
+    assert.equal(name,"preaching_dna");
+    for (const [key,def] of Object.entries(schema.$defs)) {
+      const field=def.anyOf[0].properties.verse;
+      const accepts=id=>field.enum?field.enum.includes(id):new RegExp(field.pattern).test(id);
+      assert.equal(!!field.enum,n<=28);
+      assert.equal(accepts(""),key==="standard");
+      assert.ok(accepts("V1") && accepts("V"+n));
+      for (const invalid of ["S1","V0","V1,V2"," V1"]) assert.ok(!accepts(invalid));
+      if(n<=400) assert.ok(!accepts("V"+(n+1)));
+    }
+    assert.equal(JSON.parse(data.text).ratings[0].level,null);
+  }
+});

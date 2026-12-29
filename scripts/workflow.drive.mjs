@@ -50,7 +50,7 @@ try {
     const originalFetch=globalThis.fetch, originalEnv=process.env;
     try {
       process.env={AI_PROVIDER:"openai",AI_API_KEY:"fixture"};
-      for (const scenario of ["unmapped","keyed","duplicate","missing","unknown"]) {
+      for (const scenario of ["unmapped","keyed","duplicate","duplicateKey","missing","unknown"]) {
         const mapped=scenario!=="unmapped";
         let calls=0, response;
         globalThis.fetch=async (_,init)=>{
@@ -73,13 +73,19 @@ try {
             return {id,...keyed[id],level:i%6<3?3:4};
           });
           const output=scenario==="duplicate"?repeated:mapped?keyed:ratings;
-          return {ok:true,status:200,json:async()=>({output_text:JSON.stringify({ratings:output})})};
+          let output_text=JSON.stringify({ratings:output});
+          if (scenario==="duplicateKey") output_text=output_text.replace('"ratings":{','"ratings":{"\\u00411":null,');
+          return {ok:true,status:200,json:async()=>({output_text})};
         };
         await reviewHandler({method:"POST",headers:{},body:source},{
           status(code){assert.equal(code,200);return this;},json(data){response=data;}
         });
         assert.equal(calls,1);
         const parseResponse=()=>qa.parseAssessment(response.text,source,"C4",3,"revised");
+        if (scenario==="duplicateKey") {
+          assert.throws(parseResponse,{message:"Repeated standards: A1."});
+          continue;
+        }
         if (scenario==="duplicate") {
           assert.throws(parseResponse,/Missing standards: A4, A6, B1, B3, B4, B5, C2, C3, C4, C5, C6, C7, D1, D2, D3, D4, D5, D6, D7, D8\. Repeated standards: A1, A2, A3, A5, B2, C1\./);
           continue;
@@ -146,6 +152,20 @@ try {
     assert.equal(row("D3").level,null);
     set("D3",{quoteStart:1});
     assert.equal(row("D3").level,null);
+    // Raw excerpts can start inside a bullet. Test both orders and a long gap.
+    const left="Love your enemies.",right="Pray for persecutors.";
+    set("C5",{level:3,quote:left});
+    for (const [a,b] of [["- ","- "],["1. ","2) "],["• ","  * "],["(1) ","(2) "]]) {
+      source.sermon="Obedience looks like:\n"+a+left+"\n"+b+right+"\n- Forgive.";
+      for (const [quote,second] of [["Obedience looks like:\n"+a+left,b+right+"\n- Forgive."],[right,left],[left,right]]) {
+        set("C1",{level:4,quote,second,verse:source.passageText});
+        assert.match(row("C1").reason,/two verified excerpts/);
+      }
+      source.sermon=a+left+"\r\n\r\n  - "+"More detail. ".repeat(18)+"\r\n"+b+right;
+      assert.equal(row("C1").level,null);
+      source.sermon=a+left+"\nA separate movement begins here.\n"+b+right;
+      assert.equal(row("C1").level,4);
+    }
     console.log("PASS 26-standard evidence replay, source recovery, ambiguity, omissions and self-rating isolation");
   }
   start("1 John 1:5-10","2030-06-09","No notes");

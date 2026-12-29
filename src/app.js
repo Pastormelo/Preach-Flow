@@ -903,6 +903,33 @@ function titleWording(value) {
     .replace(/[‘’]/g,"'").replace(/[“”]/g,'"') : "";
 }
 
+// A list is one example even when long items span multiple citation IDs.
+// Compare the original lines, including the lead-in and indented continuations.
+const listMarker = /^\s*(?:[-*•–—▪◦+]|\d+[.)]|\(\d+\))\s+/;
+function sameEvidenceList(source, earlierEnd, laterStart) {
+  while (earlierEnd>0 && /\s/.test(source[earlierEnd-1])) earlierEnd--;
+  while (laterStart<source.length && /\s/.test(source[laterStart])) laterStart++;
+  const start = source.lastIndexOf("\n",earlierEnd-1)+1;
+  const stop = source.indexOf("\n",laterStart);
+  const lines = source.slice(start,stop<0 ? source.length : stop).split("\n");
+  // Walk back from a wrapped continuation to its parent item.
+  let first = lines[0], cursor = start;
+  while (cursor && /^[ \t]+\S/.test(first) && !listMarker.test(first)) {
+    const prev = source.lastIndexOf("\n",cursor-2)+1;
+    first = source.slice(prev,cursor-1);
+    cursor = prev;
+  }
+  const item = listMarker.test(first);
+  if (!item && !/:\s*$/.test(first)) return false;
+  let seen = item;
+  for (const line of lines.slice(1)) {
+    if (!line.trim()) continue;
+    if (listMarker.test(line)) seen = true;
+    else if (!seen || !/^[ \t]/.test(line)) return false;
+  }
+  return seen;
+}
+
 function distinctExamples(source,quote,second,positions) {
   if (typeof second!=="string" || second.trim().length<10 || second.length>700) return false;
   // Compare wording independently of layout. Keep source offsets in the original text.
@@ -921,7 +948,7 @@ function distinctExamples(source,quote,second,positions) {
   if (first<0 || other<0) return false;
   const start = first<other ? first+quote.length : other+second.length;
   const end = Math.max(first,other);
-  return end>=start && (end-start>=150 || source.slice(start,end).includes("\n"));
+  return end>=start && !sameEvidenceList(source,start,end) && (end-start>=150 || source.slice(start,end).includes("\n"));
 }
 
 // A model may flatten paragraph breaks. Recover only the original continuous
