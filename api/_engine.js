@@ -129,7 +129,11 @@ async function callOpenAI({ key, model, system, messages, maxTokens, json, signa
       model,
       instructions: system,
       max_output_tokens: maxTokens,
-      input: messages,
+      // JSON mode checks input messages. Keep the directive independent of
+      // untrusted sermon text and leave the user's serialized evidence intact.
+      input: json
+        ? [{ role: "developer", content: "Return only a valid JSON object." }, ...messages]
+        : messages,
       ...(json ? {text:{format:{type:"json_object"}}} : {}),
     }),
   });
