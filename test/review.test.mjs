@@ -119,8 +119,47 @@ test("GPT-5.2 JSON mode explicitly requests JSON in input, separate from manuscr
     assert.equal(instruction.role, "developer");
     assert.equal(evidence.role, "user");
     const payload = JSON.parse(evidence.content);
+    if (mode === "preaching-dna-1") {
+      assert.equal(Object.values(payload.sermon).join(""), input.sermon);
+      assert.equal(Object.values(payload.passageText).join(""), input.passageText);
+      assert.deepEqual(payload.criteria.filter(c=>c.requiresVerse).map(c=>c.id), ["A1","A2","A3","A5","B2","C1"]);
+      assert.deepEqual(payload.criteria.map(({requiresVerse,...rest})=>rest), criteria);
+      continue;
+    }
     assert.equal(payload.sermon, input.sermon);
     assert.equal(payload.passageText, input.passageText);
     assert.deepEqual(payload.criteria, criteria);
   }
+});
+
+test("DNA resolves references against the current input without stitching or crossing sources", async t=>{
+  const sermon = "First continuous example.\nSecond continuous example.\n\n"+"X".repeat(139)+"🌱"+" word".repeat(70);
+  const passageText = "Scripture wording.\nAnother passage.";
+  const ratings = [
+    {id:"A1",level:4,quote:"S1",second:"S2",verse:"V2"},
+    {id:"D1",level:3,quote:"S1",second:"S2"},
+    {id:"B4",level:3,quote:"S99999",verse:"S1"},
+    {id:"C4",level:3,quote:"S1...S2"},
+    {id:"A3",level:3,quote:"V1",verse:""},
+    {id:"D8",level:null,quote:"",reason:"Insufficient evidence."},
+    {id:"C5",level:3,quote:"S1",verse:"S1"},
+  ];
+  const {request,data}=await simulate(t, review, {...body,title:"S1",sermon,passageText}, "openai",200,
+    {output_text:JSON.stringify({ratings})});
+  const payload=JSON.parse(request.input.at(-1).content);
+  const spans=Object.values(payload.sermon);
+  assert.equal(spans.join(""),sermon);
+  assert.ok(spans.every(x=>x.length<=140 && x.isWellFormed()));
+  assert.equal(Object.values(payload.passageText).join(""),passageText);
+  const rows=JSON.parse(data.text).ratings;
+  assert.deepEqual(rows[0],{id:"A1",level:4,quote:"First continuous example.",second:"Second continuous example.",verse:"Another passage."});
+  assert.equal(rows[1].quote,"S1");
+  assert.equal(rows[1].second,"Second continuous example.");
+  assert.equal(rows[2].level,null);
+  assert.equal(rows[3].quote,"S1...S2");
+  assert.equal(rows[4].level,null);
+  assert.equal(rows[4].quote,"");
+  assert.deepEqual(rows[5],ratings[5]);
+  assert.equal(rows[6].level,null);
+  assert.match(rows[6].reason,/Scripture/);
 });
