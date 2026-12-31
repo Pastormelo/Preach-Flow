@@ -306,6 +306,12 @@ try {
       if (reply==="serious" && ["A2","A3","B4"].includes(r.id)) r.level=1;
       if (["A1","A2","A3","A5","B2","C1"].includes(r.id) && input.passageText) r.verse="sample Scripture wording";
       if (reply==="list" && r.id==="C1") Object.assign(r,{level:4,quote:"Love your enemies.",second:"Pray for persecutors."});
+      if (reply==="evidence") {
+        const [setup,payoff,step,repeat]=input.sermon.split("\n").filter(Boolean);
+        if (r.id==="D2" || r.id==="D5") Object.assign(r,{level:4,quote:setup,second:payoff});
+        if (r.id==="C4") Object.assign(r,{level:4,quote:step,second:repeat});
+        if (r.id==="C7") Object.assign(r,{level:4,quote:step});
+      }
       if (reply==="list" && r.id==="C5") r.quote=input.sermon;
       if (reply==="citations") {
         if (r.id==="A2") r.verse="";
@@ -558,6 +564,24 @@ try {
   const examples=row("C5").locator("blockquote").first();
   assert.match(await examples.textContent(),/enemies\.\s*\n2\./);
   assert.equal(await examples.evaluate(el=>getComputedStyle(el).whiteSpace),"pre-line");
+  await create("John 12:1-10"); await setWork();
+  await p.evaluate(()=>{
+    const {state,render}=window.__pf;
+    const s=state.sermons.find(x=>x.id===state.activeId);
+    s.notes.manuscript="<p>The opening of the manuscript.</p><p>See how John addresses that fear.</p><p>Call your brother this week and ask him for forgiveness.</p><p>Before Friday, phone your sibling and apologize for the argument.</p>";
+    render();
+  });
+  await openReport();
+  reply="evidence";await dnaSubmit();
+  assert.match(await row("D2").textContent(),/4\/4/);
+  assert.equal(await row("D2").locator("blockquote").count(),2);
+  assert.match(await row("D5").textContent(),/separate parts/);
+  assert.match(await row("C4").textContent(),/Unassessed.*obstacle/s);
+  assert.match(await row("C7").textContent(),/4\/4/);
+  assert.equal(await row("C7").locator("blockquote").count(),1);
+  await p.reload();await go("editor");await report.locator(":scope > summary").click();
+  assert.match(await row("C7").textContent(),/4\/4/);
+  assert.match(await row("C4").textContent(),/Unassessed/);
   await newDraft(4);
   reply="error";
   await form.locator("[data-report-attempt]").selectOption("first");

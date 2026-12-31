@@ -166,6 +166,12 @@ try {
       source.sermon=a+left+"\nA separate movement begins here.\n"+b+right;
       assert.equal(row("C1").level,4);
     }
+    source.sermon="Where can we turn when hope fades? Open John to see the answer.";
+    set("C5",{level:3,quote:"Open John to see the answer."});
+    set("D2",{level:4,quote:"Where can we turn when hope fades?",second:"Open John to see the answer."});
+    assert.equal(row("D2").level,4);
+    set("D2",{quote:"Where can we turn",second:"when hope fades?"});
+    assert.equal(row("D2").level,null);
     // Fourth assessment replay, using substitute text for the private manuscript.
     const four = new Set(["A5","C5","C7","D1","D2","D3","D5","D7","D8"]);
     const primary="Main idea: Patient listening makes room for wisdom.";
@@ -192,11 +198,28 @@ try {
     change("B2",{quote:"24 Be quick to listen."});
     source.sermon+="\n24 Be quick to listen.";
     const guarded=replay();
-    for(const id of ["D3","D2","B2"]) assert.equal(guarded.rows.find(r=>r.id===id).level,null);
+    assert.equal(guarded.rows.find(r=>r.id==="D2").level,4);
+    for(const id of ["D3","B2"]) assert.equal(guarded.rows.find(r=>r.id===id).level,null);
     assert.equal(guarded.rows.find(r=>r.id==="A3").checkVerse,true);
     assert.equal(priority(guarded),"A1");
     change("B3",{level:2});
     assert.equal(priority(replay()),"B3");
+    // Use a literal response as well as the server's ID path. A malformed
+    // second excerpt must never become a valid one-excerpt rating.
+    const first="Call your brother this week and ask him for forgiveness.";
+    const again="Before Friday, phone your sibling and apologize for the argument.";
+    const contrast="A parent forgives a child after an argument.";
+    const reversal="A child forgives a parent after an argument.";
+    source.sermon=[first,"(Pause for effect)",again,contrast,"Consider a different relationship.",reversal].join("\n");
+    change("C4",{level:4,quote:first,second:again});
+    change("D5",{level:4,quote:contrast,second:reversal});
+    change("C7",{level:4,quote:first,second:""});
+    const evidence=replay();
+    assert.equal(evidence.rows.find(r=>r.id==="C4").level,null);
+    assert.equal(evidence.rows.find(r=>r.id==="D5").level,4);
+    assert.equal(evidence.rows.find(r=>r.id==="C7").level,4);
+    change("C7",{second:"A fabricated response."});
+    assert.equal(replay().rows.find(r=>r.id==="C7").level,null);
     console.log("PASS fourth assessment score, repetition, adjacent lines, verse relevance and independent coaching");
     console.log("PASS 26-standard evidence replay, source recovery, ambiguity, omissions and self-rating isolation");
   }
