@@ -903,137 +903,7 @@ function titleWording(value) {
     .replace(/[‘’]/g,"'").replace(/[“”]/g,'"') : "";
 }
 
-// Level 4 evidence rules. The API and standalone editor share this block.
-// The anchors determine quality. These rules only verify the shape of the evidence.
-const dnaEvidence = {
-  A1:["whole","Trace the passage’s burden through a challenging detail and the main claim."],
-  A2:["pair","Connect the original audience’s situation to what carries over today."],
-  A3:["developed","Weigh a difficult reading and show the limits of the inference."],
-  A4:["pair","Make a doctrinal distinction and address a likely misunderstanding."],
-  A5:["developed","Model a repeatable reading practice and show what it reveals."],
-  A6:["pair","Explain a difficult idea and turn it into proclamation or response."],
-  B1:["pair","Show what God does and how that changes fear, trust or worship."],
-  B2:["pair","Trace the biblical bridge to Christ and show why it matters here."],
-  B3:["pair","Explain the gospel plainly and address an obstacle in the invitation."],
-  B4:["whole","Show grace shaping the diagnosis and grounding later obedience."],
-  B5:["pair","Make Christ’s worth vivid and invite a fitting response."],
-  C1:["developed","Connect the passage’s command directly to a concrete response."],
-  C2:["pair","Name a possible motive humbly and make room for a different struggle."],
-  C3:["pair","Show how Christ meets the fear and enables a different response."],
-  C4:["pair","Address an obstacle and adapt the action to a different circumstance."],
-  C5:["pair","Comfort the wounded and challenge the complacent distinctly."],
-  C6:["pair","State a pressure fairly and show how the gospel answers it."],
-  C7:["developed","Give one attainable next step that fits the listeners’ situation."],
-  D1:["title","Connect the exact title to the body’s resolution of its tension."],
-  D2:["pair","Show the opening stakes and the transition into the text."],
-  D3:["whole","Trace the central claim to a deeper implication in the close."],
-  D4:["whole","Show how distinct points make the whole argument memorable."],
-  D5:["independent","Show two distinct turns that each explain why the next thought follows."],
-  D6:["whole","Compare an earlier claim with a return that adds a new implication."],
-  D7:["independent","Show distinct uses of imagery that clarify the text and return to it."],
-  D8:["pair","Resolve the opening tension and bring the main idea to a gospel invitation."]
-};
-
-function evidenceReason(id) {
-  const [kind,goal] = dnaEvidence[id];
-  if (kind==="developed") return "A 4 needs a developed example in one excerpt or two verified excerpts. "+goal;
-  if (kind==="pair") return "A 4 needs two verified excerpts that work together. "+goal;
-  return "A 4 requires two verified excerpts from separate parts of the sermon. "+goal;
-}
-
-const stageCue = /\([^()\n]*\)|\[[^\[\]\n]*\]/g;
-function spokenText(text) {
-  return text.replace(stageCue, cue=>/^\s*(?:pause|pray|read|stand|transition|silence|wait|slow down|show slide|take a breath|beat)\b/i.test(cue.slice(1)) ? " " : cue);
-}
-
-function developedExample(id,quote,second) {
-  if (dnaEvidence[id]?.[0]!=="developed" || second!=="") return false;
-  // A single citation must carry more than a bare imperative or heading.
-  const text=spokenText(quote).trim();
-  return !/[:：]$/.test(text) && (text.match(/[\p{L}\p{N}]+/gu)||[]).length>=8;
-}
-
-function repeatedEvidence(a,b) {
-  const terms = text=>spokenText(text).toLowerCase()
-    .replace(/^\s*(?:main idea|big idea|transition|illustration|point \d+)\s*:\s*/i,"")
-    .replace(/\b(?:look at |see )?(?:verse|v\.)\s*\d+\b/g,"")
-    .replace(/n['’]t\b/g," not")
-    .match(/[\p{L}\p{N}]+/gu) || [];
-  const [short,long] = [terms(a),terms(b)].sort((x,y)=>x.length-y.length);
-  if (!short.length) return true;
-  // Preserve polarity and word order. Shared vocabulary alone cannot establish
-  // that two claims say the same thing, especially when the actors change.
-  const negatives = words=>words.filter(w=>/^(never|no|not|cannot|without|neither|nor)$/.test(w)).length;
-  if (negatives(short)!==negatives(long)) return false;
-  if ((" "+long.join(" ")+" ").includes(" "+short.join(" ")+" ")) return true;
-  // Compare ordered wording without articles. Only drop a leading pronoun
-  // when matching the corresponding generic "the one who" construction.
-  const generic=[short,long].some(words=>words.slice(0,3).join(" ")==="the one who");
-  function content(words) {
-    const text=words.join(" ");
-    const claim=generic ? text.replace(/^(?:the one who|he|she|they) /,"") : text;
-    return claim.replace(/\b(?:a|an|the|of mine)\b/g,"").trim().replace(/\s+/g," ");
-  }
-  const x=content(short), y=content(long);
-  if (x===y && x.split(" ").length>=3) return true;
-  // Conservative action + recipient + purpose match for a repeated appeal.
-  // A changed deadline or introductory phrase does not add another example.
-  function appeal(words) {
-    const phrase=words.join(" ")
-      .replace(/\b(?:before|by|on) (?:monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b/g,"")
-      .replace(/\b(?:this (?:week|evening|morning)|today|tomorrow|tonight)\b/g,"")
-      .replace(/\b(?:ask (?:him |her |them )?for forgiveness|apologi[sz]e|say sorry)\b/g,"apologize")
-      .replace(/\b(?:phone|ring)\b/g,"call")
-      .replace(/\b(?:check in on|stop by to see)\b/g,"visit")
-      .replace(/\s+/g," ").trim();
-    return phrase.match(/^(call|visit|text|write|meet) (?:your |a |the )?(\w+) (?:and |to )?(apologize|pray|listen|encourage|thank|forgive)\b/);
-  }
-  const left=appeal(short), right=appeal(long);
-  if (!left || !right || left[1]!==right[1] || left[3]!==right[3]) return false;
-  const targets=[left[2],right[2]];
-  return targets[0]===targets[1] || (targets.includes("sibling") && targets.some(w=>/^(brother|sister)$/.test(w)));
-}
-
-function supportsLevelFour(id,source,start,end,a,b) {
-  if (start>end || sameEvidenceList(source,start,end) || repeatedEvidence(a,b)) return false;
-  const gap=spokenText(source.slice(start,end));
-  const kind=dnaEvidence[id]?.[0];
-  if (kind==="pair" || kind==="developed") {
-    // Complementary excerpts may be adjacent, but not two cuts in one sentence.
-    const prior=source.slice(Math.max(0,start-6),start);
-    return gap.includes("\n") || /[.!?]["'’”)]*\s/.test(gap) ||
-      (/[.!?]["'’”)]*$/.test(prior) && /^\s/.test(gap));
-  }
-  const size=gap.trim().replace(/\s+/g," ").length;
-  return size>=150 || (size>=10 && /\n[^\n]*\S[^\n]*\n/.test(gap));
-}
-
-// A list is one example even when long items span multiple citation IDs.
-// Compare the original lines, including the lead-in and indented continuations.
-const listMarker = /^\s*(?:[-*•–—▪◦+]|[a-z][.)]|\d+[.)]|\(\d+\))\s+/i;
-function sameEvidenceList(source, earlierEnd, laterStart) {
-  while (earlierEnd>0 && /\s/.test(source[earlierEnd-1])) earlierEnd--;
-  while (laterStart<source.length && /\s/.test(source[laterStart])) laterStart++;
-  const start = source.lastIndexOf("\n",earlierEnd-1)+1;
-  const stop = source.indexOf("\n",laterStart);
-  const lines = source.slice(start,stop<0 ? source.length : stop).split("\n");
-  // Walk back from a wrapped continuation to its parent item.
-  let first = lines[0], cursor = start;
-  while (cursor && /^[ \t\u00a0]+\S/.test(first) && !listMarker.test(first)) {
-    const prev = source.lastIndexOf("\n",cursor-2)+1;
-    first = source.slice(prev,cursor-1);
-    cursor = prev;
-  }
-  const item = listMarker.test(first);
-  if (!item && !/:\s*$/.test(first)) return false;
-  let seen = item;
-  for (const line of lines.slice(1)) {
-    if (!line.trim()) continue;
-    if (listMarker.test(line)) seen = true;
-    else if (!seen || !/^[ \t\u00a0]/.test(line)) return false;
-  }
-  return seen;
-}
+const {evidenceReason,fitError,developedExample,spokenText,supportsLevelFour,listMarker,sameEvidenceList} = dnaRules;
 
 function distinctExamples(source,quote,second,positions) {
   if (typeof second!=="string" || second.trim().length<10 || second.length>700) return false;
@@ -1133,6 +1003,10 @@ function parseAssessment(text, input, focus, self, attempt) {
       return {...row,reason:"The excerpt only repeats mapped Scripture. Cite the sermon’s explanation or application."};
     if (title && (!second || titleWording(second)===titleWording(quote)))
       return {...row,reason:"The title needs a separate verified excerpt from the sermon body."};
+    if (dna && level===4) {
+      const error=fitError(item);
+      if (error) return {...row,reason:error};
+    }
     if (!title && level===4 && !(dna && developedExample(c.id,quote,item.second)) &&
         !distinctExamples(input.sermon,quote,second,dna?item:undefined))
       return {...row,reason:dna ? evidenceReason(c.id) : "A 4 requires two verified excerpts from separate parts of the sermon."};

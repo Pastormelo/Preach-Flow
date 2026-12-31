@@ -11,6 +11,7 @@ assert.equal(JSON.parse(options.messages[0].content).sermon,input.sermon);
 assert.match(options.system,/MANUSCRIPT ASSESSMENT/);
 assert.throws(()=>reviewHandler.reviewOptions({...input,sermon:" "}));
 assert.match(reviewHandler.reviewOptions({sermon:"A prior client"}).messages[0].content,/A prior client/);
+const script=readFileSync("src/dna-evidence.js","utf8")+"\n"+readFileSync("src/app.js","utf8");
 const dom=new JSDOM('<div id="app"></div>',{runScripts:"outside-only",url:"http://localhost/app",pretendToBeVisual:true});
 const w=dom.window,d=w.document,errors=[];
 w.addEventListener("error",e=>errors.push(e.message));
@@ -31,7 +32,6 @@ const start=(ref,date,style)=>{
   assert.equal(d.querySelectorAll('.flow-stages button').length,4);
 };
 try {
-  const script=readFileSync("src/app.js","utf8");
   w.eval(script+'\nwindow.qa={dnaPriority,dnaSummary,parseAssessment,assessmentExcerpt,DNA_VERSION,initSupabase,accountKey,LAST_OWNER,mentorRow,saveMentors,reportResult,practiceEvidence,profileSummaryLines,getActive,librarySearchText,guessImportMeta,buildSharePayload,SHARE_KINDS,normalizeSermon,elapsed,timeAdvice,ui,render,phaseNoteText,manuscriptPhaseDef};');
   // Let the initial status and Bible picker requests settle before simulating input.
   await new Promise(resolve=>setImmediate(resolve));
@@ -60,10 +60,14 @@ try {
           const payload=JSON.parse(request.input.at(-1).content);
           assert.equal(payload.passageText.V1,source.passageText);
           const ratings=payload.criteria.map(({id,requiresVerse},index)=>({
-            ...rows[index],quote:id==="D1"?source.title:"S1",second:id==="D1"?"S2":"",
+            ...rows[index],evidenceFit:"",quote:id==="D1"?source.title:"S1",second:id==="D1"?"S2":"",
             verse:requiresVerse && mapped?"V1":""
           }));
           const keyed=Object.fromEntries(ratings.reverse().map(({id,...value})=>[id,value]));
+          if (scenario==="keyed") {
+            Object.assign(keyed.D7,{level:4,quote:"S1",second:"S2",evidenceFit:"complement"});
+            Object.assign(keyed.C7,{level:4,quote:"S4",second:"",evidenceFit:"complete"});
+          }
           if (scenario==="missing") delete keyed.D8;
           if (scenario==="unknown") keyed.PRIVATE=keyed.D8;
           // Production failure: four repetitions of the six mapped rows plus A1 and A2.
@@ -73,7 +77,7 @@ try {
             return {id,...keyed[id],level:i%6<3?3:4};
           });
           const output=scenario==="duplicate"?repeated:mapped?keyed:ratings;
-          let output_text=JSON.stringify({ratings:output});
+          let output_text=JSON.stringify({ratings:output,growthPriority:""});
           if (scenario==="duplicateKey") output_text=output_text.replace('"ratings":{','"ratings":{"\\u00411":null,');
           return {ok:true,status:200,json:async()=>({output_text})};
         };
@@ -95,6 +99,10 @@ try {
           continue;
         }
         const replay=parseResponse();
+        if (scenario==="keyed") {
+          assert.equal(replay.rows.find(r=>r.id==="D7").second,"A second part.");
+          assert.equal(replay.rows.find(r=>r.id==="C7").level,4);
+        }
         assert.deepEqual(Array.from(replay.rows,r=>r.id),ids);
         assert.equal(replay.rows.filter(r=>r.level).length,mapped?26:20);
         for (const r of replay.rows.filter(r=>["A1","A2","A3","A5","B2","C1"].includes(r.id))) {
@@ -107,7 +115,8 @@ try {
       process.env=originalEnv;
     }
     console.log("PASS mocked handler to report, 20/26 without citations and 26/26 with verified mapped IDs");
-    const set=(id,changes)=>Object.assign(rows.find(r=>r.id===id),changes);
+    const set=(id,changes)=>Object.assign(rows.find(r=>r.id===id),
+      changes.level===4 ? {evidenceFit:id==="D3" ? "development" : "complement"} : {},changes);
     set("D1",{quote:source.title,second:"The first movement."});
     for (const id of ["A2","A3"]) set(id,{verse:""});
     for (const id of ["A5","B2","B4","B5","C1","C4","C5","D2","D7"])
@@ -184,6 +193,7 @@ try {
     source.passageText="Be quick to listen.\nBe slow to speak.";
     const replayRows=ids.map(id=>({id,level:four.has(id)?4:3,reason:"Supported.",drill:"Rehearse.",test:"What changes?",
       quote:id==="D1"?source.title:start,second:four.has(id)?end:"",
+      evidenceFit:four.has(id)?({D3:"development",D5:"independent"}[id] || "complement"):"",
       verse:["A1","A2","A3","A5","B2","C1"].includes(id)?"Be quick to listen.":""}));
     const replay=(focus="C4",growthPriority="B2")=>qa.parseAssessment(JSON.stringify({ratings:replayRows,growthPriority}),source,focus,3,"revised");
     const priority=a=>qa.dnaPriority(a,qa.dnaSummary(a)).id;
@@ -198,6 +208,8 @@ try {
     change("B2",{quote:"24 Be quick to listen."});
     source.sermon+="\n24 Be quick to listen.";
     const guarded=replay();
+    assert.equal(qa.dnaSummary(guarded).earned,62.25);
+    assert.equal(qa.dnaSummary(guarded).covered,77);
     assert.equal(guarded.rows.find(r=>r.id==="D2").level,4);
     for(const id of ["D3","B2"]) assert.equal(guarded.rows.find(r=>r.id===id).level,null);
     assert.equal(guarded.rows.find(r=>r.id==="A3").checkVerse,true);
@@ -211,15 +223,40 @@ try {
     const contrast="A parent forgives a child after an argument.";
     const reversal="A child forgives a parent after an argument.";
     source.sermon=[first,"(Pause for effect)",again,contrast,"Consider a different relationship.",reversal].join("\n");
-    change("C4",{level:4,quote:first,second:again});
+    change("C4",{level:4,quote:first,second:again,evidenceFit:"repetition"});
     change("D5",{level:4,quote:contrast,second:reversal});
-    change("C7",{level:4,quote:first,second:""});
+    change("C7",{level:4,quote:first,second:"",evidenceFit:"complete"});
     const evidence=replay();
     assert.equal(evidence.rows.find(r=>r.id==="C4").level,null);
     assert.equal(evidence.rows.find(r=>r.id==="D5").level,4);
     assert.equal(evidence.rows.find(r=>r.id==="C7").level,4);
-    change("C7",{second:"A fabricated response."});
+    change("C7",{second:"A fabricated response.",evidenceFit:"complement"});
     assert.equal(replay().rows.find(r=>r.id==="C7").level,null);
+    // Verify literal fallbacks against the original text, without server offsets.
+    const lead="Only a life built on Jesus will stand.";
+    const close="Only a life built on Jesus will stand, so your plans may fall apart and you will still have hope.";
+    const turn="Watch how this warning unfolds across the passage.";
+    const control="The preacher speaks to the crowd.";
+    change("C2",{quote:control});
+    function check(id,a,b,fit,gap,expected) {
+      source.sermon=[a+gap+b,control].join("\n");
+      for (const [quote,second] of b?[[a,b],[b,a]]:[[a,""]]) {
+        change(id,{level:4,quote,second,evidenceFit:fit});
+        assert.equal(replay().rows.find(r=>r.id===id).level,expected,id+" "+a+" / "+b);
+      }
+    }
+    const space="\n"+turn+"\n";
+    check("D3",lead,close,"development",space,4);
+    check("D3",lead,lead.replace("Jesus","Christ"),"development",space,null);
+    check("D7","A storm exposes a cracked foundation.","The builder in Matthew shows us what it means to obey.","complement"," ",4);
+    check("D2","Look closely at Dr.","Martin Lloyd-Jones on this point.","complement"," ",null);
+    check("D2","Notice carefully v.","24 where Jesus speaks.","complement"," ",null);
+    check("D2",'The prophet cried, "Wake up!"',"while the crowd slept.","complement"," ",null);
+    check("D2","Where can we turn in grief","when every human foundation fails us?","complement","\n",null);
+    check("D2","C. S. Lewis writes about pride.","J. I. Packer explains its danger.","complement","\n\n",4);
+    check("C4","Call your brother and pray for your sick aunt in the hospital.","Call your brother and pray before his major surgery next month.","complement","\n",4);
+    check("C7","Trust Christ today and tell one friend.","","complete","",4);
+    check("C7","We really need to think much more about this.","","insufficient","",null);
     console.log("PASS fourth assessment score, repetition, adjacent lines, verse relevance and independent coaching");
     console.log("PASS 26-standard evidence replay, source recovery, ambiguity, omissions and self-rating isolation");
   }
@@ -345,7 +382,7 @@ for (const failConfig of [false,true]) {
       },
       onAuthStateChange(){}
     }})};
-    w.eval(readFileSync("src/app.js","utf8"));
+    w.eval(script);
     w.__pf.render();
     assert.ok(w.location.hash===callback,"startup replaced the sign-in fragment before session initialization");
     release();

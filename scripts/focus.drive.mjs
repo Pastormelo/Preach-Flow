@@ -307,10 +307,12 @@ try {
       if (["A1","A2","A3","A5","B2","C1"].includes(r.id) && input.passageText) r.verse="sample Scripture wording";
       if (reply==="list" && r.id==="C1") Object.assign(r,{level:4,quote:"Love your enemies.",second:"Pray for persecutors."});
       if (reply==="evidence") {
-        const [setup,payoff,step,repeat]=input.sermon.split("\n").filter(Boolean);
+        const [setup,payoff,step,repeat,call,image,returnToText,claim,,close]=input.sermon.split("\n").filter(Boolean);
         if (r.id==="D2" || r.id==="D5") Object.assign(r,{level:4,quote:setup,second:payoff});
         if (r.id==="C4") Object.assign(r,{level:4,quote:step,second:repeat});
-        if (r.id==="C7") Object.assign(r,{level:4,quote:step});
+        if (r.id==="C7") Object.assign(r,{level:4,quote:call});
+        if (r.id==="D7") Object.assign(r,{level:4,quote:image,second:returnToText});
+        if (r.id==="D3") Object.assign(r,{level:4,quote:claim,second:close});
       }
       if (reply==="list" && r.id==="C5") r.quote=input.sermon;
       if (reply==="citations") {
@@ -321,6 +323,7 @@ try {
         if (r.id==="D7") Object.assign(r,{level:4,second:"Not a second example."});
         if (r.id==="D8") Object.assign(r,{level:null,quote:"",reason:"Not enough evidence."});
       }
+      if (r.level===4) r.evidenceFit=({D3:"development",D5:"independent",C4:"repetition",C7:"complete"})[r.id] || "complement";
       if (reply==="concern" && r.id==="B3") r.level=2;
     }
     if (reply==="repeated") {
@@ -568,7 +571,15 @@ try {
   await p.evaluate(()=>{
     const {state,render}=window.__pf;
     const s=state.sermons.find(x=>x.id===state.activeId);
-    s.notes.manuscript="<p>The opening of the manuscript.</p><p>See how John addresses that fear.</p><p>Call your brother this week and ask him for forgiveness.</p><p>Before Friday, phone your sibling and apologize for the argument.</p>";
+    s.notes.manuscript=[
+      "The opening of the manuscript.","See how John addresses that fear.",
+      "Call your brother this week and ask him for forgiveness.",
+      "Before Friday, phone your sibling and apologize for the argument.",
+      "Trust Christ today and tell one friend.",
+      "A storm exposes a cracked foundation.","Jesus shows how a builder’s choices reveal what he trusts.",
+      "Only a life built on Jesus will stand.","Consider the passage’s final warning.",
+      "Only a life built on Jesus will stand, so when the storm comes your hope is secure."
+    ].map(line=>"<p>"+line+"</p>").join("");
     render();
   });
   await openReport();
@@ -579,6 +590,11 @@ try {
   assert.match(await row("C4").textContent(),/Unassessed.*obstacle/s);
   assert.match(await row("C7").textContent(),/4\/4/);
   assert.equal(await row("C7").locator("blockquote").count(),1);
+  assert.match(await row("C7").textContent(),/tell one friend/);
+  for (const id of ["D3","D7"]) {
+    assert.match(await row(id).textContent(),/4\/4/);
+    assert.equal(await row(id).locator("blockquote").count(),2);
+  }
   await p.reload();await go("editor");await report.locator(":scope > summary").click();
   assert.match(await row("C7").textContent(),/4\/4/);
   assert.match(await row("C4").textContent(),/Unassessed/);
