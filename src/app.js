@@ -903,39 +903,14 @@ function titleWording(value) {
     .replace(/[‘’]/g,"'").replace(/[“”]/g,'"') : "";
 }
 
-// A list is one example even when long items span multiple citation IDs.
-// Compare the original lines, including the lead-in and indented continuations.
-const listMarker = /^\s*(?:[-*•–—▪◦+]|\d+[.)]|\(\d+\))\s+/;
-function sameEvidenceList(source, earlierEnd, laterStart) {
-  while (earlierEnd>0 && /\s/.test(source[earlierEnd-1])) earlierEnd--;
-  while (laterStart<source.length && /\s/.test(source[laterStart])) laterStart++;
-  const start = source.lastIndexOf("\n",earlierEnd-1)+1;
-  const stop = source.indexOf("\n",laterStart);
-  const lines = source.slice(start,stop<0 ? source.length : stop).split("\n");
-  // Walk back from a wrapped continuation to its parent item.
-  let first = lines[0], cursor = start;
-  while (cursor && /^[ \t]+\S/.test(first) && !listMarker.test(first)) {
-    const prev = source.lastIndexOf("\n",cursor-2)+1;
-    first = source.slice(prev,cursor-1);
-    cursor = prev;
-  }
-  const item = listMarker.test(first);
-  if (!item && !/:\s*$/.test(first)) return false;
-  let seen = item;
-  for (const line of lines.slice(1)) {
-    if (!line.trim()) continue;
-    if (listMarker.test(line)) seen = true;
-    else if (!seen || !/^[ \t]/.test(line)) return false;
-  }
-  return seen;
-}
+const {evidenceReason,fitError,developedExample,spokenText,supportsLevelFour,listMarker,sameEvidenceList} = dnaRules;
 
 function distinctExamples(source,quote,second,positions) {
   if (typeof second!=="string" || second.trim().length<10 || second.length>700) return false;
   // Compare wording independently of layout. Keep source offsets in the original text.
   const wording = text=>text.trim().replace(/\s+/g," ");
   const a = wording(quote), b = wording(second);
-  if (a.includes(b) || b.includes(a)) return false;
+  if (!positions && (a.includes(b) || b.includes(a))) return false;
   // Validate the cited occurrence against the pending draft. A literal without
   // a position cannot establish separation if it occurs more than once.
   function locate(value,offset) {
@@ -948,6 +923,7 @@ function distinctExamples(source,quote,second,positions) {
   if (first<0 || other<0) return false;
   const start = first<other ? first+quote.length : other+second.length;
   const end = Math.max(first,other);
+  if (positions) return supportsLevelFour(positions.id,source,start,end,quote,second);
   return end>=start && !sameEvidenceList(source,start,end) && (end-start>=150 || source.slice(start,end).includes("\n"));
 }
 
@@ -992,6 +968,8 @@ function parseAssessment(text, input, focus, self, attempt) {
   }
   const id = genId(), when = Date.now(), revision = revisionOf(input.sermon);
   const field = v=>typeof v==="string" && v.trim().length && v.length<=700;
+  const wording = s=>s.toLowerCase().replace(/^\s*\d+\s+/,"").replace(/[^\p{L}\p{N}]+/gu," ").trim();
+  const mappedLines = new Set((input.passageText || "").split("\n").map(wording).filter(Boolean));
   const rows = input.criteria.map(c=>{
     const item = byId.get(c.id);
     const {level,reason,drill,test}=item;
@@ -1019,14 +997,35 @@ function parseAssessment(text, input, focus, self, attempt) {
     const quote = title ? (titleWording(item.quote)===titleWording(input.title) ? input.title : "") : excerpt(item.quote);
     if (!quote) return {...row,reason:title ? "The cited title did not match." : "Could not verify a continuous manuscript excerpt."};
     const second = title || level===4 ? excerpt(item.second) : "";
+    if (dna && [quote,second].some(text=>text && !spokenText(text).trim()))
+      return {...row,reason:"A stage direction alone does not demonstrate the skill."};
+    if (dna && needsVerse && [quote,second].some(text=>text && mappedLines.has(wording(text))))
+      return {...row,reason:"The excerpt only repeats mapped Scripture. Cite the sermon’s explanation or application."};
     if (title && (!second || titleWording(second)===titleWording(quote)))
       return {...row,reason:"The title needs a separate verified excerpt from the sermon body."};
-    if (!title && level===4 && (!second || !distinctExamples(input.sermon,quote,second,dna?item:undefined)))
-      return {...row,reason:"A 4 requires two verified excerpts from separate parts of the sermon."};
-    return {...row,level,quote,reason,verse,second,drill,test};
+    if (dna && level===4) {
+      const error=fitError(item);
+      if (error) return {...row,reason:error};
+    }
+    if (!title && level===4 && !(dna && developedExample(c.id,quote,item.second)) &&
+        !distinctExamples(input.sermon,quote,second,dna?item:undefined))
+      return {...row,reason:dna ? evidenceReason(c.id) : "A 4 requires two verified excerpts from separate parts of the sermon."};
+    // Flag a quoted phrase found elsewhere in the map. Never substitute a
+    // different verse or infer a rating from word overlap.
+    const checkVerse = dna && needsVerse && [...reason.matchAll(/["“‘]([^"”’]{8,})["”’]/g)].some(match=>{
+      const phrase = wording(match[1]);
+      return phrase.length>=8 && !wording(verse).includes(phrase) &&
+        [...mappedLines].some(line=>line.includes(phrase));
+    });
+    const checkApplication = dna && c.id==="C1" && wording(quote).split(" ").length<=5 &&
+      input.sermon.split("\n").filter(line=>listMarker.test(line)).length>=2;
+    return {...row,level,quote,reason,verse,second,drill,test,
+      ...(checkVerse?{checkVerse:true}:{}),...(checkApplication?{checkApplication:true}:{})};
   });
   if (!rows.some(r=>r.level)) throw Error("No verifiable ratings");
+  const growthPriority = rows.find(r=>r.id===result.growthPriority && r.level)?.id || "";
   return {id,when,revision,version:input.mode,attempt,passage:input.passage,focus,rows,
+    ...(input.mode===DNA_VERSION && growthPriority ? {growthPriority} : {}),
     ...(input.mode===DNA_VERSION ? {title:input.title,complete:input.complete,mapped:Boolean(input.passageText)} : {})};
 }
 
@@ -3945,6 +3944,8 @@ function reportGroups(a,score,priority,levels) {
       ${r.level?`<p>Guide ${r.level}/4 · ${levels[r.level-1]}</p><blockquote>${escapeHtml(r.quote)}</blockquote>`:""}
       ${r.second?`<blockquote>${escapeHtml(r.second)}</blockquote>`:""}
       ${r.verse?`<p>Mapped passage</p><blockquote>${escapeHtml(r.verse)}</blockquote>`:""}
+      ${r.checkApplication?`<p class="pf-helper">Check this brief excerpt against the examples in your manuscript. Does it show the action described?</p>`:""}
+      ${r.checkVerse?`<p class="pf-helper">Check the citation. The explanation quotes wording from another part of the mapped passage.</p>`:""}
       ${r.self?`<p>Your rating · ${r.self}/4</p>`:""}
       <p>${escapeHtml(r.reason)}</p>
       ${r.level?`<p><b>Exercise</b> · ${escapeHtml(r.drill)}</p>
@@ -3966,14 +3967,28 @@ function reportGroups(a,score,priority,levels) {
   }).join("");
 }
 
+function dnaPriority(a,score) {
+  const eligible = a.rows.filter(r=>r.level && !r.disputed);
+  if (score.concerns.length) return eligible.find(r=>r.id===score.concerns[0]);
+  const lowest = Math.min(...eligible.map(r=>r.level));
+  const candidates = eligible.filter(r=>r.level===lowest);
+  const pick = candidates.find(r=>r.id===a.growthPriority);
+  if (pick) return pick;
+  // Deterministic fallback for older reports or an unavailable recommendation.
+  const weight = r=>DNA_WRITTEN.find(c=>c.id===r.id)?.weight || 0;
+  return candidates.sort((a,b)=>weight(b)-weight(a))[0];
+}
+
 function reportResult(s,a,revision) {
   const focus = a.rows.find(r=>r.id===a.focus);
   const score = a.version===DNA_VERSION ? dnaSummary(a) : null;
   const levels = reviewLevels(a.version);
   const weakest = a.rows.filter(r=>r.level && !r.disputed).sort((x,y)=>x.level-y.level)[0];
-  const priority = score?.concerns.length ? a.rows.find(r=>r.id===score.concerns[0]) :
-    score && weakest?.level<3 && focus?.level>=3 ? weakest :
-    focus?.level && !focus.disputed ? focus : weakest;
+  const priority = score ? dnaPriority(a,score) : focus?.level && !focus.disputed ? focus : weakest;
+  const why = score?.concerns.length ? "Review this foundational concern first." :
+    priority?.level===4 ? "All rated skills are excellent. Keep practicing this strength." :
+    priority?.id===a.growthPriority ? "The Guide selected this among the lowest verified ratings." :
+    "Lowest verified rating, with ties resolved by rubric weight.";
   const keep = score && a.rows.filter(r=>r!==priority && !r.disputed && r.level>=3)
     .sort((x,y)=>y.level-x.level)[0];
   const rated = a.rows.filter(r=>r.level && !r.disputed).length;
@@ -3985,9 +4000,13 @@ function reportResult(s,a,revision) {
     ${score ? dnaOverview(a,score) : ""}
     ${keep ? `<section class="dna-strength"><b>Strength to preserve · ${escapeHtml(keep.label)}</b>
       <p>${escapeHtml(keep.reason)}</p><details><summary>Why keep it?</summary><blockquote>${escapeHtml(keep.quote)}</blockquote></details></section>`:""}
+    ${score && focus ? `<section class="dna-personal"><b>Your practice focus · ${escapeHtml(focus.label)}</b>
+      <p>${focus.self?"Your rating · "+focus.self+"/4 · ":""}${focus.disputed?"Disputed":focus.level?"Guide "+focus.level+"/4":"Unassessed"}</p>
+      ${focus!==priority && focus.level && !focus.disputed?`<p>${escapeHtml(focus.drill)}</p>`:""}</section>`:""}
     ${priority ? `<section class="report-focus">
-      <span class="pf-eyebrow">${score?"Next practice step":"Practice first"}</span>
+      <span class="pf-eyebrow">${score?"Recommended growth priority":"Practice first"}</span>
       <h3>${escapeHtml(priority.label)}</h3>
+      ${score?`<p class="pf-helper">${why}</p>`:""}
       ${score ? `<p>${escapeHtml(priority.reason)}</p>
         <p><b>Five-minute rehearsal</b> · Take a minute to locate the passage. ${escapeHtml(priority.drill)} Try it twice in 90 seconds each. Spend the final minute naming what changed.</p>
         <details><summary>Check the evidence and rating</summary>`:""}

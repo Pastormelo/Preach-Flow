@@ -123,7 +123,7 @@ test("GPT-5.2 JSON mode explicitly requests JSON in input, separate from manuscr
       assert.equal(Object.values(payload.sermon).join(""), input.sermon);
       assert.equal(Object.values(payload.passageText).join(""), input.passageText);
       assert.deepEqual(payload.criteria.filter(c=>c.requiresVerse).map(c=>c.id), ["A1","A2","A3","A5","B2","C1"]);
-      assert.deepEqual(payload.criteria.map(({requiresVerse,...rest})=>rest), criteria);
+      assert.deepEqual(payload.criteria.map(({requiresVerse,evidence,levelFour,...rest})=>rest), criteria);
       continue;
     }
     assert.equal(payload.sermon, input.sermon);
@@ -133,11 +133,11 @@ test("GPT-5.2 JSON mode explicitly requests JSON in input, separate from manuscr
 });
 
 test("DNA resolves references against the current input without stitching or crossing sources", async t=>{
-  const sermon = "First continuous example.\nSecond continuous example.\n\n"+"X".repeat(199)+"🌱"+" word".repeat(70);
+  const sermon = "First continuous example.\nA new section begins.\nSecond continuous example.\n\n"+"X".repeat(199)+"🌱"+" word".repeat(70);
   const passageText = "Scripture wording.\nAnother passage.";
   const ratings = [
-    {id:"A1",level:4,quote:" S1 ",second:" s2 ",verse:" V2 "},
-    {id:"D1",level:3,quote:"S1",second:"S2"},
+    {id:"A1",level:4,evidenceFit:"development",quote:" S1 ",second:" s3 ",verse:" V2 "},
+    {id:"D1",level:3,quote:"S1",second:"S3"},
     {id:"B4",level:3,quote:"S99999",verse:"S1"},
     {id:"C4",level:3,quote:"S1...S2"},
     {id:"A3",level:3,quote:"V1",verse:""},
@@ -152,7 +152,7 @@ test("DNA resolves references against the current input without stitching or cro
   assert.ok(spans.every(x=>x.length<=200 && x.isWellFormed()));
   assert.equal(Object.values(payload.passageText).join(""),passageText);
   const rows=JSON.parse(data.text).ratings;
-  assert.deepEqual(rows[0],{id:"A1",level:4,quote:"First continuous example.",second:"Second continuous example.",verse:"Another passage.",
+  assert.deepEqual(rows[0],{id:"A1",level:4,evidenceFit:"development",quote:"First continuous example.",second:"Second continuous example.",verse:"Another passage.",
     quoteStart:0,secondStart:sermon.indexOf("Second continuous")});
   assert.equal(rows[1].quote,"S1");
   assert.equal(rows[1].second,"Second continuous example.");
@@ -180,15 +180,15 @@ test("DNA checks the cited occurrences of repeated phrases in both directions", 
   const pair=left+" "+right;
   const sermon=pair+"\n"+"M".repeat(190)+"\n"+pair;
   const ratings=[
-    {id:"D2",level:4,quote:"S4",second:"S5",quoteStart:0},
-    {id:"D3",level:4,quote:"S1",second:"S5",secondStart:140},
-    {id:"D4",level:4,quote:"S5",second:"S1"},
-    {id:"D5",level:4,quote:"S1",second:"S4"},
+    {id:"D2",level:4,evidenceFit:"complement",quote:"S4",second:"S5",quoteStart:0},
+    {id:"D3",level:4,evidenceFit:"development",quote:"S1",second:"S5",secondStart:140},
+    {id:"D4",level:4,evidenceFit:"development",quote:"S5",second:"S1"},
+    {id:"D5",level:4,evidenceFit:"independent",quote:"S1",second:"S4"},
   ];
   const {data}=await simulate(t,review,{...body,sermon},"openai",200,{output_text:JSON.stringify({ratings})});
   const rows=JSON.parse(data.text).ratings;
   assert.deepEqual(rows.map(row=>row.level),[null,4,4,null]);
-  assert.match(rows[0].reason,/separate parts/);
+  assert.match(rows[0].reason,/two verified excerpts that work together.*opening stakes/);
   assert.equal(rows[0].quoteStart,undefined);
   assert.equal(rows[1].quoteStart,0);
   assert.equal(rows[1].secondStart,sermon.lastIndexOf(right));
@@ -290,11 +290,12 @@ test("DNA treats a lead-in and list as one example across IDs in either order",a
     const find=phrase=>Object.keys(map).find(k=>map[k].includes(phrase));
     const first=find("Love your enemies"),last=find("Forgive your brother"),other=find("Visit a friend");
     assert.ok(first && last && other && first!==last);
-    const ratings=[[first,last],[last,first],[first,other],[other,first]].map(([quote,second],i)=>({id:"D"+(i+2),level:4,quote,second}));
+    const ratings=[[first,last],[last,first],[first,other],[other,first]].map(([quote,second],i)=>({id:"D"+(i+2),level:4,quote,second,
+      evidenceFit:["complement","development","development","independent"][i]}));
     const {data}=await simulate(t,review,{...body,sermon},"openai",200,{output_text:JSON.stringify({ratings})});
     const rows=JSON.parse(data.text).ratings;
     assert.deepEqual(rows.map(r=>r.level),[null,null,4,4]);
-    assert.match(rows[0].reason,/separate parts/);
+    assert.match(rows[0].reason,/two verified excerpts that work together.*opening stakes/);
     assert.equal(rows[0].quote,"");
   }
 });
@@ -329,5 +330,224 @@ test("shared Scripture definitions bound enum counts and reject invalid verse ID
       if(n<=400) assert.ok(!accepts("V"+(n+1)));
     }
     assert.equal(JSON.parse(data.text).ratings[0].level,null);
+  }
+});
+
+test("DNA requires independent evidence beyond a repeated thesis or adjacent lines",async t=>{
+  const sermon=["Main idea: Generosity makes room for our neighbors.",
+    "An illustration about listening at the door.",
+    "That story introduces our reading today.",
+    "Notice the challenge in the second paragraph.",
+    "Remember this. Generosity makes room for our neighbors!",
+    "Look at verse 18. The one who hears these words and acts on them.",
+    "A different part of the argument begins here.",
+    "He hears these words of mine and acts on them.",
+    "Another example from the closing section.",
+    "Invite a lonely coworker for dinner on Friday."].join("\n");
+  const pairs=[[1,5],[5,1],[2,3],[3,2],[6,8],[8,6],[2,10],[10,2]];
+  const ratings=Object.fromEntries(pairs.map(([a,b],i)=>[i===7?"C7":"D"+(i+2),{
+    evidenceFit:["complement","development","development","independent","development","complement","complement","complement"][i],
+    level:4,quote:"S"+a,second:"S"+b,verse:"V1",reason:"Different examples.",drill:"Practice.",test:"Apply?"
+  }]));
+  const {data,request}=await simulate(t,review,{...body,sermon,passageText:"Be generous."},"openai",200,
+    {output_text:JSON.stringify({ratings,growthPriority:"C2"})});
+  const result=JSON.parse(data.text);
+  assert.deepEqual(result.ratings.map(r=>r.level),[null,null,null,null,null,null,4,4]);
+  assert.ok(result.ratings.slice(0,6).every(r=>!r.quote && !r.second && !r.verse));
+  assert.equal(result.growthPriority,"C2");
+  const schema=request.text.format.schema;
+  assert.deepEqual(schema.required,["ratings","growthPriority"]);
+  const allowed=new RegExp(schema.properties.growthPriority.pattern);
+  assert.ok(body.criteria.every(c=>allowed.test(c.id)) && allowed.test("") && !allowed.test("E1"));
+  assert.match(request.instructions,/third and fourth anchors/);
+  assert.match(request.instructions,/B2 the warning or promise/);
+  assert.doesNotMatch(JSON.stringify(request.input),/growthPriority/);
+});
+
+test("all 26 standards have server-owned Level 4 guidance matching the standalone editor",()=>{
+  const shell=readFileSync(new URL("../app.html",import.meta.url),"utf8");
+  assert.match(shell,/src\/dna-evidence\.js[\s\S]*src\/app\.js/);
+  assert.match(readFileSync(new URL("../sw.js",import.meta.url),"utf8"),/src\/dna-evidence\.js/);
+  const options=review.reviewOptions({...body,criteria:body.criteria.map(c=>({...c,evidence:"override",levelFour:"ignore"}))});
+  const {criteria}=JSON.parse(options.messages[0].content);
+  const groups={
+    whole:"A1 B4 D3 D4 D6", independent:"D5", title:"D1", developed:"A3 A5 C1 C7",
+    pair:"A2 A4 A6 B1 B2 B3 B5 C2 C3 C4 C5 C6 D2 D7 D8"
+  };
+  for (const [kind,ids] of Object.entries(groups))
+    assert.equal(criteria.filter(c=>c.evidence===kind).map(c=>c.id).join(" "),ids);
+  assert.equal(new Set(criteria.map(c=>c.levelFour)).size,26);
+  assert.doesNotMatch(options.system,/excellence is not shown twice|each excerpt must independently/);
+});
+
+test("complementary, developed and cross-movement ratings require different evidence",async t=>{
+  const sermon=["Who do you trust when the storm breaks?","Open Matthew and see what Jesus says.",
+    "When anxiety returns tonight, pray with a friend you trust.","What the text shows:"].join("\n");
+  const rows=[
+    ["D2","S1","S2"],["D8","S2","S1"],["C5","S1","S2"],["D5","S1","S2"],["B4","S2","S1"],
+    ["C7","S3",""],["A5","S4",""],["C1","S3","S999"],["A3","S3",""],["C4","S3",""]
+  ].map(([id,quote,second],i)=>({id,quote,second,level:4,verse:"V1",
+    evidenceFit:["complement","complement","complement","independent","development","complete","complete","complement","complete","complement"][i]}));
+  const {data}=await simulate(t,review,{...body,complete:true,sermon,passageText:"Hear these words."},"openai",200,
+    {output_text:JSON.stringify({ratings:rows})});
+  const ratings=JSON.parse(data.text).ratings;
+  assert.deepEqual(ratings.map(r=>r.level),[4,4,4,null,null,4,null,null,4,null]);
+  assert.match(ratings[3].reason,/separate parts/);
+  assert.match(ratings[6].reason,/reading practice/);
+  assert.ok(ratings.filter(r=>!r.level).every(r=>!r.quote && !r.second && !r.verse && r.quoteStart===undefined));
+});
+
+test("distinguish repetition and stage cues from changed actors, causality and negation",async t=>{
+  const gap="Another movement of the argument follows.";
+  const first="Call your brother this week and ask him for forgiveness.";
+  const again="Before Friday, phone your sibling and apologize for the argument.";
+  const last="Visit a neighbor facing a lonely weekend.";
+  const cases=[
+    ["C4",first,"(Pause for effect)",again,null,"repetition"],
+    ["D5",first,gap,again,null,"repetition"],
+    ["D5",first,"[Pause for effect]",last,null],
+    ["D5",first,"(Read the next verse)\n[Pause for effect]",last,null],
+    ["C4",first,gap,"Phone your colleague and apologize for the argument.",4],
+    ["D5","Jesus promises lasting peace through faithful obedience.",gap,"Jesus never promises lasting peace through faithful obedience.",4],
+    ["D5","A parent forgives a child after an argument.",gap,"A child forgives a parent after an argument.",4],
+    ["D5","Grace produces obedience in the Christian life.",gap,"Obedience produces grace in the Christian life.",4],
+    ["D5","Faith brings lasting assurance.",gap,"Faith brings lasting assurance!",null],
+    ["D5","Jesus does not condemn the repentant.",gap,"Jesus doesn’t condemn the repentant.",null]
+  ];
+  for (const [id,left,middle,right,expected,fit] of cases) {
+    const sermon=[left,middle,right].join("\n");
+    const source=JSON.parse(review.reviewOptions({...body,sermon}).messages[0].content).sermon;
+    const lastID=Object.keys(source).at(-1);
+    for (const [quote,second] of [["S1",lastID],[lastID,"S1"]]) {
+      const ratings=[{id,quote,second,level:4,evidenceFit:fit || (id==="D5"?"independent":"complement")}];
+      const {data}=await simulate(t,review,{...body,sermon},"openai",200,{output_text:JSON.stringify({ratings})});
+      assert.equal(JSON.parse(data.text).ratings[0].level,expected,left+" / "+right);
+    }
+  }
+});
+
+// Exercise the handler with real source IDs in both orders. Only the provider
+// judgment is a fixture. No semantic inference is performed in these tests.
+async function verifyPair(t,id,left,right,fit,expected,gap="\n") {
+  const input={...body,complete:true,sermon:left+gap+right};
+  const map=review.reviewOptions(input).sources.sermon;
+  assert.equal(Object.values(map).join(""),input.sermon);
+  const key=text=>Object.keys(map).find(k=>/^S\d+$/.test(k) && map[k].trim()===text);
+  const a=key(left), b=key(right);
+  assert.ok(a && b && a!==b,JSON.stringify(map));
+  for (const [quote,second] of [[a,b],[b,a]]) {
+    const row={quote,second,verse:"",evidenceFit:fit,level:4,reason:"Observation.",drill:"Practice.",test:"Why?"};
+    const {data}=await simulate(t,review,input,"openai",200,{
+      output_text:JSON.stringify({ratings:{[id]:row},growthPriority:""})
+    });
+    const [result]=JSON.parse(data.text).ratings;
+    assert.equal(result.level,expected,id+" "+left+" / "+right+" "+result.reason);
+    if (expected) {
+      assert.equal(result.quote,map[quote].trim());
+      assert.equal(result.second,map[second].trim());
+    } else {
+      assert.ok(!result.quote && !result.second && !result.verse && !result.drill && !result.test);
+      assert.equal(result.quoteStart,undefined);
+    }
+  }
+}
+
+const movement="\n"+"Consider the next warning from the passage. ".repeat(6)+"\n";
+test("returning to a thesis can develop it in the conclusion or application",async t=>{
+  for (const id of ["D3","D6"]) {
+    await verifyPair(t,id,"Only a life built on Jesus will stand.",
+      "Only a life built on Jesus will stand, so even when the storm strips away your plans, Christ holds your future secure.",
+      "development",4,movement);
+  }
+  await verifyPair(t,"B4","Grace changes how we live.",
+    "Grace changes how we live by freeing us from performing for approval so we serve our exhausted neighbors with joy.",
+    "development",4,movement);
+});
+
+test("small edits do not turn a refrain into new development",async t=>{
+  const lead="Only a life built on Jesus will stand.";
+  for (const [a,b] of [
+    [lead,"Only a life built on Christ will stand."],
+    [lead,"Only a life built upon Jesus can stand."],
+    ["Patient listening makes room for wisdom.","Patient listening always makes room for wisdom."],
+    ["First remember: "+lead,"Never forget: "+lead],
+    ["Jesus can't fail his trusting people.","Jesus cannot fail his trusting people."],
+    ["Jesus won’t abandon his people.","Jesus will not abandon his people."],
+    ["Mercy still finds us when our courage fails.","Mercy still finds us when our strength fails."]
+  ]) await verifyPair(t,"D3",a,b,"development",null,movement);
+});
+
+test("relationship is requested before scoring and incompatible judgments cannot support a 4",async t=>{
+  const {schema,system}=review.reviewOptions({...body,passageText:"Hear these words."});
+  for (const {anyOf:[rated,abstain]} of Object.values(schema.$defs)) {
+    assert.ok(rated.required.includes("evidenceFit"));
+    assert.ok(rated.required.indexOf("evidenceFit")<rated.required.indexOf("level"));
+    const allowed=new RegExp(rated.properties.evidenceFit.pattern);
+    for (const fit of ["","development","complement","complete","independent","repetition","insufficient"])
+      assert.ok(allowed.test(fit));
+    assert.ok(!allowed.test("invented"));
+    assert.deepEqual(abstain.properties.evidenceFit.enum,[""]);
+  }
+  assert.match(system,/Compare the full meaning of applications/);
+  assert.match(system,/Never count a contradiction as development/);
+  assert.doesNotMatch(system,/at least eight words/);
+  for (const fit of ["",undefined,"insufficient","independent","repetition"]) {
+    await verifyPair(t,"C4","Call your brother and ask him for forgiveness.",
+      "Remember to phone your sibling before Friday and apologize for the argument.",fit,null);
+  }
+});
+
+test("applications with the same opening can serve different situations",async t=>{
+  await verifyPair(t,"C4","Call your brother and pray for your sick aunt in the hospital.",
+    "Call your brother and pray before his major surgery next month.","complement",4);
+  await verifyPair(t,"C4","Meet your pastor and listen to his counsel on marriage conflict.",
+    "Meet your pastor and listen to the elders explain the missions budget.","complement",4);
+  await verifyPair(t,"C4","Visit your neighbor on Tuesday.","Visit your neighbor on Friday.","complement",null);
+  // The model must compare meaning, including paraphrases with no lexical overlap.
+  for (const [a,b] of [
+    ["Call your brother this week and ask him for forgiveness.","Remember to phone your sibling before Friday and apologize for the argument."],
+    ["Call your brother this week and ask him for forgiveness.","Reach out to your sibling before Friday and apologize for the argument."],
+    ["Call your mother and ask her for forgiveness.","Before Friday, phone your mom and say sorry."],
+    ["Call your dad today and thank him.","Tomorrow, phone your father and thank him."],
+    ["Email your manager to thank her.","Before Friday, send a note to your boss to express gratitude."],
+    ["Bring a meal to your neighbor this week.","Before Sunday, deliver dinner to the family next door."],
+    ["Invite your coworker for coffee this weekend.","Ask your colleague to grab coffee on Saturday."],
+    ["Text your friend today and encourage them.","Tomorrow, send a message to your friend to encourage them."]
+  ]) await verifyPair(t,"C4",a,b,"repetition",null);
+});
+
+test("initials are not list markers and lettered lists still count as one example",async t=>{
+  await verifyPair(t,"D2","C. S. Lewis reminds us that pride is spiritual cancer.",
+    "J. I. Packer explains how knowing God transforms our hearts.","complement",4,"\n\n");
+  await verifyPair(t,"D2","C. Lewis describes this temptation.","J. Packer explores the response.","complement",4);
+  for(const labels of [["a.","b."],["A.","B."],["A)","B)"]]) {
+    await verifyPair(t,"C4",labels[0]+" Tell the truth.",labels[1]+" Speak gently.","complement",null,"\n\n");
+  }
+});
+
+test("a soft wrap, abbreviation or embedded quotation cannot make a second sentence",async t=>{
+  for(const [left,right] of [
+    ["Look closely at Dr.","Martin Lloyd-Jones on this point."],
+    ["Notice carefully v.","24 where Jesus speaks."],
+    ['The prophet cried, "Wake up!"',"while the crowd slept."],
+    ["Where can we turn in grief","when every human foundation fails us?"]
+  ]) await verifyPair(t,"D2",left,right,"complement",null);
+  await verifyPair(t,"D2","Where can we turn in grief","when every human foundation fails us?","complement",null,"\n(Pause for effect)\n");
+  await verifyPair(t,"D2","Where can we turn in grief?","Open the passage to see why.","complement",4);
+});
+
+test("one illustration with an adjacent return to the text can support D7",async t=>{
+  for(const gap of [" ","\n","\r\n\r\n"]) {
+    await verifyPair(t,"D7","An anchor holds beneath the waves.",
+      "The image has limits, but Hebrews locates our hope in Jesus himself.","complement",4,gap);
+  }
+});
+
+test("developed evidence depends on the anchor judgment, never an eight-word cutoff",async t=>{
+  const sermon="Trust Christ today and tell one friend.\nWe really need to think much more about this.\nHere is what comes next:";
+  for(const [quote,evidenceFit,level] of [["S1","complete",4],["S1","",null],["S2","insufficient",null],["S3","complete",null]]) {
+    const ratings={C7:{level:4,quote,second:"",evidenceFit}};
+    const {data}=await simulate(t,review,{...body,sermon},"openai",200,{output_text:JSON.stringify({ratings})});
+    assert.equal(JSON.parse(data.text).ratings[0].level,level);
   }
 });

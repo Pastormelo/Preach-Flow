@@ -1,6 +1,6 @@
 // Cache the public shell alone. No API responses, user content or shared links.
 const CACHE="pf-shell-dev";
-const SHELL=["/app","/src/app.js?v=pf-4","/src/styles.css?v=pf-4","/assets/preach-flow-mark.svg?v=open-word-1"];
+const SHELL=["/app","/src/dna-evidence.js?v=pf-4","/src/app.js?v=pf-4","/src/styles.css?v=pf-4","/assets/preach-flow-mark.svg?v=open-word-1"];
 self.addEventListener("install",event=>{
   event.waitUntil(caches.open(CACHE).then(cache=>cache.addAll(
     SHELL.map(path=>new Request(new URL(path,self.location.origin),{credentials:"omit",cache:"reload"}))

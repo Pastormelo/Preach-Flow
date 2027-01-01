@@ -306,6 +306,14 @@ try {
       if (reply==="serious" && ["A2","A3","B4"].includes(r.id)) r.level=1;
       if (["A1","A2","A3","A5","B2","C1"].includes(r.id) && input.passageText) r.verse="sample Scripture wording";
       if (reply==="list" && r.id==="C1") Object.assign(r,{level:4,quote:"Love your enemies.",second:"Pray for persecutors."});
+      if (reply==="evidence") {
+        const [setup,payoff,step,repeat,call,image,returnToText,claim,,close]=input.sermon.split("\n").filter(Boolean);
+        if (r.id==="D2" || r.id==="D5") Object.assign(r,{level:4,quote:setup,second:payoff});
+        if (r.id==="C4") Object.assign(r,{level:4,quote:step,second:repeat});
+        if (r.id==="C7") Object.assign(r,{level:4,quote:call});
+        if (r.id==="D7") Object.assign(r,{level:4,quote:image,second:returnToText});
+        if (r.id==="D3") Object.assign(r,{level:4,quote:claim,second:close});
+      }
       if (reply==="list" && r.id==="C5") r.quote=input.sermon;
       if (reply==="citations") {
         if (r.id==="A2") r.verse="";
@@ -315,6 +323,7 @@ try {
         if (r.id==="D7") Object.assign(r,{level:4,second:"Not a second example."});
         if (r.id==="D8") Object.assign(r,{level:null,quote:"",reason:"Not enough evidence."});
       }
+      if (r.level===4) r.evidenceFit=({D3:"development",D5:"independent",C4:"repetition",C7:"complete"})[r.id] || "complement";
       if (reply==="concern" && r.id==="B3") r.level=2;
     }
     if (reply==="repeated") {
@@ -323,7 +332,7 @@ try {
     }
     if (reply==="error") return route.fulfill({status:429,json:{error:true,code:"rate_limit",text:"PRIVATE upstream"}});
     if (reply==="slow") await new Promise(r=>{unblock=r;received();});
-    return route.fulfill({json:{text:JSON.stringify({ratings:reply==="partial"?ratings.slice(1):ratings})}});
+    return route.fulfill({json:{text:JSON.stringify({ratings:reply==="partial"?ratings.slice(1):ratings,growthPriority:"C4"})}});
   });
   const report=p.locator("[data-report]");
   const form=report.locator(".report-form");
@@ -497,7 +506,8 @@ try {
   assert.match(await totals.innerText(),/Recording only/);
   assert.match(await card.locator(".dna-strength").innerText(),/Strength to preserve/);
   assert.match(await card.innerText(),/The gift · Confirmed complete/);
-  assert.match(await card.locator(".report-focus").innerText(),/Conclusion and resolution/);
+  assert.match(await card.locator(".dna-personal").innerText(),/Your practice focus · Conclusion and resolution/);
+  assert.match(await card.locator(".report-focus").innerText(),/Practical specificity/);
   await card.locator('[data-area="B"] > summary').click();
   await row("B3").locator("summary").click();
   await row("B3").locator("[data-action=report-dispute]").click();
@@ -506,6 +516,8 @@ try {
   await p.reload();await go("editor");await report.locator(":scope > summary").click();
   assert.match(await totals.innerText(),/60.8 \/ 81 points observed/);
   assert.match(await overview.innerText(),/Disputed/);
+  assert.match(await card.locator(".report-focus").innerText(),/Practical specificity/);
+  assert.match(await card.locator(".dna-personal").innerText(),/Conclusion and resolution/);
   await guide();
   await memory.locator(":scope > summary").click();
   await act("growth-filter").selectOption("Conclusion");
@@ -555,6 +567,37 @@ try {
   const examples=row("C5").locator("blockquote").first();
   assert.match(await examples.textContent(),/enemies\.\s*\n2\./);
   assert.equal(await examples.evaluate(el=>getComputedStyle(el).whiteSpace),"pre-line");
+  await create("John 12:1-10"); await setWork();
+  await p.evaluate(()=>{
+    const {state,render}=window.__pf;
+    const s=state.sermons.find(x=>x.id===state.activeId);
+    s.notes.manuscript=[
+      "The opening of the manuscript.","See how John addresses that fear.",
+      "Call your brother this week and ask him for forgiveness.",
+      "Before Friday, phone your sibling and apologize for the argument.",
+      "Trust Christ today and tell one friend.",
+      "A storm exposes a cracked foundation.","Jesus shows how a builder’s choices reveal what he trusts.",
+      "Only a life built on Jesus will stand.","Consider the passage’s final warning.",
+      "Only a life built on Jesus will stand, so when the storm comes your hope is secure."
+    ].map(line=>"<p>"+line+"</p>").join("");
+    render();
+  });
+  await openReport();
+  reply="evidence";await dnaSubmit();
+  assert.match(await row("D2").textContent(),/4\/4/);
+  assert.equal(await row("D2").locator("blockquote").count(),2);
+  assert.match(await row("D5").textContent(),/separate parts/);
+  assert.match(await row("C4").textContent(),/Unassessed.*obstacle/s);
+  assert.match(await row("C7").textContent(),/4\/4/);
+  assert.equal(await row("C7").locator("blockquote").count(),1);
+  assert.match(await row("C7").textContent(),/tell one friend/);
+  for (const id of ["D3","D7"]) {
+    assert.match(await row(id).textContent(),/4\/4/);
+    assert.equal(await row(id).locator("blockquote").count(),2);
+  }
+  await p.reload();await go("editor");await report.locator(":scope > summary").click();
+  assert.match(await row("C7").textContent(),/4\/4/);
+  assert.match(await row("C4").textContent(),/Unassessed/);
   await newDraft(4);
   reply="error";
   await form.locator("[data-report-attempt]").selectOption("first");

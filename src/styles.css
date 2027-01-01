@@ -8328,7 +8328,7 @@ body {
 .dna-overview, .dna-strength, .dna-area { overflow-wrap: anywhere; line-height: 1.5; }
 .dna-status { margin: 16px 0; padding: 12px 16px; background: var(--pf-sunk); }
 .dna-status p:last-child { margin-bottom: 0; }
-.dna-strength { margin-top: 18px; }
+.dna-strength, .dna-personal { margin-top: 18px; overflow-wrap: anywhere; }
 .dna-area > summary { color: var(--pf-acc-text); }
 .dna-area > summary b { white-space: nowrap; font-variant-numeric: tabular-nums; }
 .dna-area > details { margin-inline-start: clamp(8px, 2vw, 22px); }
