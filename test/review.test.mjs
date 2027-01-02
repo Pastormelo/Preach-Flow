@@ -227,7 +227,7 @@ test("DNA constrains the six Scripture ratings to current mapped IDs or an expli
     assert.equal(ratings.type,"object");
     assert.deepEqual(ratings.required,body.criteria.map(c=>c.id));
     const shapes=Object.values(schema.$defs).flatMap(def=>def.anyOf || [def]);
-    for (const shape of [schema,ratings,...shapes]) {
+    for (const shape of [schema,ratings,...shapes.filter(s=>s.type==="object")]) {
       assert.equal(shape.additionalProperties,false);
       assert.deepEqual(shape.required,Object.keys(shape.properties));
     }
@@ -238,15 +238,21 @@ test("DNA constrains the six Scripture ratings to current mapped IDs or an expli
     const refs=Object.keys(payload.passageText).filter(k=>/^V\d+$/.test(k));
     for (const {id} of body.criteria) {
       const ref=ratings.properties[id].$ref;
-      assert.match(ref,/^#\/\$defs\/(scripture|standard)$/);
+      assert.match(ref,/^#\/\$defs\/(scripture|standard)_/);
       const def=schema.$defs[ref.split("/").at(-1)];
       const options=(def.anyOf || [def]).map(s=>s.properties);
       assert.ok(options.every(p=>!Object.hasOwn(p,"id")));
       if (options[0].level.type==="integer") assert.equal(Object.keys(options[0])[0],"quote");
       const rated=options.filter(p=>p.level.type==="integer");
       const required=mapped.includes(id);
-      assert.equal(rated.length,required && !refs.length ? 0 : 1);
-      if (rated.length) assert.deepEqual(rated[0].verse.enum,required ? refs : ["",...refs]);
+      assert.equal(rated.length,required && !refs.length ? 0 : ["A3","A5","C1","C7"].includes(id)?3:2);
+      for (const p of rated) {
+        const field=schema.$defs[p.verse.$ref.split("/").at(-1)];
+        const valid=value=>field.enum ? field.enum.includes(value) : new RegExp(field.pattern).test(value);
+        assert.equal(valid(""),!required);
+        assert.ok(refs.every(valid));
+        assert.ok(!valid("V999") && !valid("S1"));
+      }
       assert.deepEqual(options.find(p=>p.level.type==="null").verse.enum,[""]);
     }
   }
@@ -320,11 +326,10 @@ test("shared Scripture definitions bound enum counts and reject invalid verse ID
     const {request,data}=await simulate(t,review,{...body,passageText},"openai",200,{output_text:JSON.stringify({ratings})});
     const {schema,name}=request.text.format;
     assert.equal(name,"preaching_dna");
-    for (const [key,def] of Object.entries(schema.$defs)) {
-      const field=def.anyOf[0].properties.verse;
+    for (const key of ["mappedVerse","optionalVerse"]) {
+      const field=schema.$defs[key];
       const accepts=id=>field.enum?field.enum.includes(id):new RegExp(field.pattern).test(id);
-      assert.equal(!!field.enum,n<=28);
-      assert.equal(accepts(""),key==="standard");
+      assert.equal(accepts(""),key==="optionalVerse");
       assert.ok(accepts("V1") && accepts("V"+n));
       for (const invalid of ["S1","V0","V1,V2"," V1"]) assert.ok(!accepts(invalid));
       if(n<=400) assert.ok(!accepts("V"+(n+1)));
@@ -479,14 +484,18 @@ test("small edits do not turn a refrain into new development",async t=>{
 
 test("relationship is requested before scoring and incompatible judgments cannot support a 4",async t=>{
   const {schema,system}=review.reviewOptions({...body,passageText:"Hear these words."});
-  for (const {anyOf:[rated,abstain]} of Object.values(schema.$defs)) {
-    assert.ok(rated.required.includes("evidenceFit"));
-    assert.ok(rated.required.indexOf("evidenceFit")<rated.required.indexOf("level"));
-    const allowed=new RegExp(rated.properties.evidenceFit.pattern);
-    for (const fit of ["","development","complement","complete","independent","repetition","insufficient"])
-      assert.ok(allowed.test(fit));
-    assert.ok(!allowed.test("invented"));
-    assert.deepEqual(abstain.properties.evidenceFit.enum,[""]);
+  for (const key of Object.values(schema.properties.ratings.properties)) {
+    const shapes=schema.$defs[key.$ref.split("/").at(-1)].anyOf;
+    assert.equal(new Set(shapes.map(s=>s.required[0])).size,shapes.length);
+    for (const shape of shapes) {
+      const {level,evidenceFit}=shape.properties;
+      if (level.enum?.includes(4)) {
+        assert.deepEqual(level.enum,[4]);
+        assert.ok(shape.required.includes("fallback"));
+        assert.ok(shape.required.indexOf("evidenceFit")<shape.required.indexOf("level"));
+        assert.match(evidenceFit.enum[0],/^(development|complement|complete|independent)$/);
+      } else assert.deepEqual(evidenceFit.enum,[""]);
+    }
   }
   assert.match(system,/Compare the full meaning of applications/);
   assert.match(system,/Never count a contradiction as development/);
@@ -550,4 +559,81 @@ test("developed evidence depends on the anchor judgment, never an eight-word cut
     const {data}=await simulate(t,review,{...body,sermon},"openai",200,{output_text:JSON.stringify({ratings})});
     assert.equal(JSON.parse(data.text).ratings[0].level,level);
   }
+});
+
+test("strict decoding separates 1–3, abstention and each permitted fourth anchor",()=>{
+  const {schema}=review.reviewOptions({...body,passageText:"The first line.\nA second verse."});
+  const resolve=node=>node.$ref ? schema.$defs[node.$ref.split("/").at(-1)] : node;
+  const row=resolve(schema.properties.ratings.properties.A1);
+  assert.ok(row.anyOf);
+  for (const [id,ref] of Object.entries(schema.properties.ratings.properties)) {
+    const choices=resolve(ref).anyOf;
+    const [lower,...rest]=choices;
+    const abstain=rest.pop();
+    assert.deepEqual(lower.properties.level.enum,[1,2,3]);
+    assert.equal(abstain.properties.level.type,"null");
+    const single=["A3","A5","C1","C7"].includes(id);
+    assert.equal(rest.length,single?2:1);
+    for (const {properties:p,required} of rest) {
+      const complete=p.evidenceFit.enum[0]==="complete";
+      const expected=["A1","B4","D3","D4","D6"].includes(id)?"development":
+        id==="D5"?"independent":complete?"complete":"complement";
+      assert.deepEqual(p.evidenceFit.enum,[expected]);
+      assert.deepEqual(p.level.enum,[4]);
+      assert.ok(required.includes("second") && required.includes("evidenceFit"));
+      if (complete) {
+        assert.ok(single);
+        assert.deepEqual(p.second.enum,[""]);
+      } else {
+        const accepts=new RegExp(p.second.pattern);
+        assert.ok(accepts.test("S23"));
+        for (const invalid of [""," ","V1","S0","S1 S2","context1"]) assert.ok(!accepts.test(invalid));
+      }
+      const [alternative,none]=resolve(p.fallback).anyOf;
+      assert.equal(none.type,"null");
+      assert.deepEqual(alternative.properties.level.enum,[3]);
+      assert.deepEqual(alternative.properties.verse,p.verse);
+      assert.deepEqual(alternative.properties.second,lower.properties.second);
+      assert.deepEqual(alternative.required,["quote","second","verse","level","reason","drill","test"]);
+    }
+  }
+});
+
+test("a failed 4 never implies a 3 or borrows its coaching or evidence",async t=>{
+  const sermon="Hear the command and explain its meaning.\nCall a neighbor who needs help.\n(Pause for effect)\nThe mapped command.";
+  const input={...body,sermon,passageText:"The mapped command."};
+  const fallback={level:3,quote:"S2",second:"",verse:"V1",reason:"An attainable action follows the command.",
+    drill:"Practice the response.",test:"Where is a similar response warranted?"};
+  const proposed={level:4,quote:"S1",second:"S1",verse:"V1",evidenceFit:"complement",
+    reason:"Two examples show excellence.",drill:"Original drill.",test:"Original test?"};
+  async function check(changes={},edit={},id="C1"){
+    const item={...proposed,fallback:changes===null?null:{...fallback,...changes},...edit};
+    const {data}=await simulate(t,review,input,"openai",200,{output_text:JSON.stringify({ratings:{[id]:item}})});
+    return JSON.parse(data.text).ratings[0];
+  }
+  assert.deepEqual(await check(),{...fallback,id:"C1",quote:"Call a neighbor who needs help.",verse:"The mapped command."});
+  for (const changes of [null,{level:2},{level:4},{reason:" "},{reason:"TWO EXAMPLES SHOW EXCELLENCE!"},
+    {drill:""},{test:null},{quote:"S999"},{quote:"S3"},{quote:"S4"},{quote:"V1"},{verse:""},
+    {verse:"S1"},{verse:"V9"},{verse:"V1/V2"},{second:"S1"}]) {
+    const rejected=await check(changes);
+    assert.equal(rejected.level,null,JSON.stringify(changes));
+    assert.equal(rejected.quote,"");
+    assert.ok(!("fallback" in rejected));
+  }
+  assert.equal((await check({}, {level:null})).level,null);
+  assert.equal((await check({}, {level:2})).level,2);
+  assert.equal((await check({}, {second:"",evidenceFit:"complete"})).level,4);
+  assert.equal((await check({}, {}, "B3")).level,null);
+  assert.equal((await check({quote:body.title,second:"S2"},{evidenceFit:""},"D1")).level,3);
+  assert.equal((await check({quote:"Other",second:"S2"},{evidenceFit:""},"D1")).level,null);
+});
+
+test("word-study announcements and application prompts cannot replace demonstrations",async t=>{
+  const sermon=["There’s a word that ties this whole section together.",
+    "Compare the command in verse 2 with the repeated verb in verse 8.",
+    "Finish these two sentences.","Call your neighbor before the weekend."].join("\n");
+  const source={...body,sermon,passageText:"A supporting line."};
+  const ratings=["A5","A5","C1","C4"].map((id,i)=>({id,level:3,verse:"V1",quote:"S"+(i+1)}));
+  const {data}=await simulate(t,review,source,"openai",200,{output_text:JSON.stringify({ratings})});
+  assert.deepEqual(JSON.parse(data.text).ratings.map(r=>r.level),[null,3,null,3]);
 });

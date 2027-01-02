@@ -970,8 +970,7 @@ function parseAssessment(text, input, focus, self, attempt) {
   const field = v=>typeof v==="string" && v.trim().length && v.length<=700;
   const wording = s=>s.toLowerCase().replace(/^\s*\d+\s+/,"").replace(/[^\p{L}\p{N}]+/gu," ").trim();
   const mappedLines = new Set((input.passageText || "").split("\n").map(wording).filter(Boolean));
-  const rows = input.criteria.map(c=>{
-    const item = byId.get(c.id);
+  function validate(c,item) {
     const {level,reason,drill,test}=item;
     const row={id:c.id,label:c.label,skill:reviewSkill(c.id,input.mode),report:id,when,
       revision,version:input.mode,attempt,passage:input.passage,self:focus===c.id?self:null,disputed:false,
@@ -1021,6 +1020,18 @@ function parseAssessment(text, input, focus, self, attempt) {
       input.sermon.split("\n").filter(line=>listMarker.test(line)).length>=2;
     return {...row,level,quote,reason,verse,second,drill,test,
       ...(checkVerse?{checkVerse:true}:{}),...(checkApplication?{checkApplication:true}:{})};
+  }
+  const rows = input.criteria.map(c=>{
+    const item=byId.get(c.id);
+    const primary=validate(c,item);
+    // An otherwise well-formed 4 can still fail here (e.g. Scripture-only
+    // manuscript evidence). Recheck the separate judgment on this exact draft.
+    const other=item.fallback;
+    if (input.mode!==DNA_VERSION || primary.level!==null || item.level!==4 ||
+        other?.level!==3 || other.id!==c.id || !field(other.reason) ||
+        (field(item.reason) && wording(item.reason)===wording(other.reason))) return primary;
+    const alternate=validate(c,other);
+    return alternate.level===3 ? alternate : primary;
   });
   if (!rows.some(r=>r.level)) throw Error("No verifiable ratings");
   const growthPriority = rows.find(r=>r.id===result.growthPriority && r.level)?.id || "";
