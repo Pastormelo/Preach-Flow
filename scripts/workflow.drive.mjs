@@ -1,3 +1,4 @@
+import {fifthInput,replayFifth} from "./fifth-replay.mjs";
 // Local regression check. Install jsdom as a development-only tool to run it.
 import {readFileSync} from "node:fs";
 import assert from "node:assert/strict";
@@ -258,6 +259,7 @@ try {
     check("C7","Trust Christ today and tell one friend.","","complete","",4);
     check("C7","We really need to think much more about this.","","insufficient","",null);
     console.log("PASS fourth assessment score, repetition, adjacent lines, verse relevance and independent coaching");
+    await replayFifth(qa,fifthInput(source.criteria));
     console.log("PASS 26-standard evidence replay, source recovery, ambiguity, omissions and self-rating isolation");
   }
   start("1 John 1:5-10","2030-06-09","No notes");

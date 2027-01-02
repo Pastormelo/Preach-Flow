@@ -309,6 +309,10 @@ try {
       if (reply==="evidence") {
         const [setup,payoff,step,repeat,call,image,returnToText,claim,,close]=input.sermon.split("\n").filter(Boolean);
         if (r.id==="D2" || r.id==="D5") Object.assign(r,{level:4,quote:setup,second:payoff});
+        // A verified alternative must still survive the editor's source checks.
+        if (r.id==="C2" || r.id==="C3") Object.assign(r,{level:4,quote:setup,second:"Invented second example.",
+          fallback:{id:r.id,level:3,quote:r.id==="C2"?step:"Imaginary support.",second:"",verse:"",
+            reason:"The single example identifies a struggle.",drill:"Explain the struggle.",test:"What is the motive?"}});
         if (r.id==="C4") Object.assign(r,{level:4,quote:step,second:repeat});
         if (r.id==="C7") Object.assign(r,{level:4,quote:call});
         if (r.id==="D7") Object.assign(r,{level:4,quote:image,second:returnToText});
@@ -584,6 +588,10 @@ try {
   });
   await openReport();
   reply="evidence";await dnaSubmit();
+  assert.match(await row("C2").textContent(),/3\/4/);
+  assert.match(await row("C2").textContent(),/single example identifies/);
+  assert.doesNotMatch(await row("C2").textContent(),/Invented second/);
+  assert.match(await row("C3").textContent(),/Unassessed/);
   assert.match(await row("D2").textContent(),/4\/4/);
   assert.equal(await row("D2").locator("blockquote").count(),2);
   assert.match(await row("D5").textContent(),/separate parts/);
@@ -598,6 +606,8 @@ try {
   await p.reload();await go("editor");await report.locator(":scope > summary").click();
   assert.match(await row("C7").textContent(),/4\/4/);
   assert.match(await row("C4").textContent(),/Unassessed/);
+  assert.match(await row("C2").textContent(),/single example identifies/);
+  assert.match(await row("C3").textContent(),/Unassessed/);
   await newDraft(4);
   reply="error";
   await form.locator("[data-report-attempt]").selectOption("first");
