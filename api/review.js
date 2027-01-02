@@ -241,8 +241,15 @@ function ratingKeys(json) {
 // Reject clear lead-ins only. The coach still has to judge meaning in context.
 function setupOnly(id, value) {
   const spoken = spokenText(value).trim();
-  if (id==="A5" && /^(?:there(?: is|['’]s)|notice|look for|watch for)\s+(?:actually )?(?:a|one|the) (?:repeated )?(?:word|phrase|pattern|verb)\b/i.test(spoken)) {
-    return !/[:“”"‘’]|[.!?]\s+|\b(?:verse|vv?\.)\s*\d/i.test(spoken.replace(/['’]s\b/ig,""));
+  if (id==="A5") {
+    // Limit the guard to announcements. "Notice the word mercy repeated
+    // in both prayers" already identifies the term, even without quotes.
+    const lead = /^(?:there(?: is|['’]s)|notice|look for|watch for)\s+(?:actually )?(?:a|one|the) (?:repeated )?(?:word|phrase|pattern|verb)\b\s*/i;
+    const start = spoken.match(lead);
+    if (!start) return false;
+    const rest = spoken.slice(start[0].length);
+    return /^(?:[.!?:]?$|(?:that|which) (?:ties|links|connects|runs|holds|appears|repeats|occurs)\b)/i.test(rest) &&
+      !/[:“”"'‘’]|[.!?]\s+|\b(?:verse|vv?\.)\s*\d/i.test(rest);
   }
   return (id==="C1" || id==="C4") && /^(?:finish|complete|fill in|write down) (?:these|the|this) (?:two )?(?:sentences?|blanks?|steps?)[.:]?$/i.test(spoken);
 }
@@ -309,7 +316,7 @@ function resolveCitations(text, {sermon, passageText, starts, original, title, c
         row[field + "Start"] = starts[ref];
       }
     }
-    if (row.level && [row.quote,row.second].some(v=>typeof v==="string" && setupOnly(row.id,v))) {
+    if (row.level && [row.quote,row.level===4 && row.second].some(v=>typeof v==="string" && setupOnly(row.id,v))) {
       return withhold(row,"The quotation introduces the example. Cite the comparison or action itself.");
     }
     if (row.level!==4 || !Object.hasOwn(dnaEvidence,row.id)) return;
@@ -342,6 +349,7 @@ function resolveCitations(text, {sermon, passageText, starts, original, title, c
   function alternative(id, candidate, reason) {
     if (candidate?.level!==3 || !Object.hasOwn(dnaEvidence,id) ||
         (!complete && (id==="B3" || id==="D8"))) return;
+    if (Object.keys(candidate).some(k=>!["quote","second","verse","level","reason","drill","test"].includes(k))) return;
     const {quote,second,verse,drill,test}=candidate;
     if (![candidate.reason,drill,test].every(field) || !wording(candidate.reason) ||
         (field(reason) && wording(candidate.reason)===wording(reason)) ||

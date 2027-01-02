@@ -612,7 +612,7 @@ test("a failed 4 never implies a 3 or borrows its coaching or evidence",async t=
     return JSON.parse(data.text).ratings[0];
   }
   assert.deepEqual(await check(),{...fallback,id:"C1",quote:"Call a neighbor who needs help.",verse:"The mapped command."});
-  for (const changes of [null,{level:2},{level:4},{reason:" "},{reason:"TWO EXAMPLES SHOW EXCELLENCE!"},
+  for (const changes of [null,{level:2},{level:4},{id:"B1"},{quoteStart:0},{reason:" "},{reason:"TWO EXAMPLES SHOW EXCELLENCE!"},
     {drill:""},{test:null},{quote:"S999"},{quote:"S3"},{quote:"S4"},{quote:"V1"},{verse:""},
     {verse:"S1"},{verse:"V9"},{verse:"V1/V2"},{second:"S1"}]) {
     const rejected=await check(changes);
@@ -631,9 +631,11 @@ test("a failed 4 never implies a 3 or borrows its coaching or evidence",async t=
 test("word-study announcements and application prompts cannot replace demonstrations",async t=>{
   const sermon=["There’s a word that ties this whole section together.",
     "Compare the command in verse 2 with the repeated verb in verse 8.",
-    "Finish these two sentences.","Call your neighbor before the weekend."].join("\n");
+    "Finish these two sentences.","Call your neighbor before the weekend.",
+    "Notice the word 'mercy' repeated in both prayers to connect the two requests.",
+    "Notice the word mercy repeated in both prayers to connect the two requests."].join("\n");
   const source={...body,sermon,passageText:"A supporting line."};
-  const ratings=["A5","A5","C1","C4"].map((id,i)=>({id,level:3,verse:"V1",quote:"S"+(i+1)}));
+  const ratings=["A5","A5","C1","C4","A5","A5"].map((id,i)=>({id,level:3,verse:"V1",quote:"S"+(i+1)}));
   const {data}=await simulate(t,review,source,"openai",200,{output_text:JSON.stringify({ratings})});
-  assert.deepEqual(JSON.parse(data.text).ratings.map(r=>r.level),[null,3,null,3]);
+  assert.deepEqual(JSON.parse(data.text).ratings.map(r=>r.level),[null,3,null,3,3,3]);
 });
